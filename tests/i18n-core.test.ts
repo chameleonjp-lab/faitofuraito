@@ -49,6 +49,28 @@ test('browser locale selection maps regional and Chinese script tags safely', ()
   assert.equal(resolveLocale('ja', ['fr']), 'ja');
 });
 
+test('explicit Chinese script wins over regional defaults; bare Chinese is Simplified', () => {
+  assert.equal(resolveLocale('auto', ['zh-Hans-TW']), 'zh-Hans');
+  assert.equal(resolveLocale('auto', [' zH_hAnS_Hk ']), 'zh-Hans');
+  assert.equal(resolveLocale('auto', ['zh-Hant-CN']), 'zh-Hant');
+  assert.equal(resolveLocale('auto', ['zh-MO']), 'zh-Hant');
+  assert.equal(resolveLocale('auto', ['zh']), 'zh-Hans');
+  assert.equal(resolveLocale('auto', ['zh-CN-x-hant']), 'zh-Hans');
+});
+
+test('a saved language wins; auto tries supported preferences in order', () => {
+  assert.equal(resolveLocale('zh-Hant', ['zh-Hans-CN', 'fr-CA']), 'zh-Hant');
+  assert.equal(resolveLocale('auto', ['xx-YY', 'de-DE', 'fr-CA']), 'de');
+  assert.equal(resolveLocale('auto', [' ', 'fr-CA', 'en-US']), 'fr');
+});
+
+test('automatic startup distinguishes absent preferences from unsupported ones', () => {
+  assert.equal(resolveLocale('auto'), 'ja');
+  assert.equal(resolveLocale('auto', []), 'ja');
+  assert.equal(resolveLocale('auto', [' ', '']), 'ja');
+  assert.equal(resolveLocale('auto', [' ', 'xx-YY']), 'en');
+});
+
 test('invalid saved choice falls back to auto instead of selecting an unsupported locale', () => {
   assert.equal(normalizeLanguageSelection('auto'), 'auto');
   assert.equal(normalizeLanguageSelection('zh-Hant'), 'zh-Hant');

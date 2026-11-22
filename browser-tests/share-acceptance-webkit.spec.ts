@@ -90,22 +90,28 @@ async function openSharePage(page: Page, context: BrowserContext) {
 // Each phase/orientation owns its time budget; the same 60 locale combinations
 // remain covered without making natural flight compete with the home sweep.
 for (const viewport of VIEWPORTS) {
-  test(`mobile home share controls are reachable at ${viewport.width}x${viewport.height} for every locale`, async ({ page, context }) => {
-    test.setTimeout(90_000);
-    const network = await openSharePage(page, context);
-    await page.setViewportSize(viewport);
-    for (const language of LANGUAGES) {
-      await page.locator('#home [data-language-select]').selectOption(language);
-      await expect(page.locator('html')).toHaveAttribute('lang', language === 'pt-BR' ? 'pt-BR' : language);
-      await assertTapTarget(page, '#start');
-      await assertTapTarget(page, '#share-home');
-      await page.locator('#share-home').click();
-      await assertLatestShareIntent(page);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    }
-    expect(network.unexpected).toEqual([]);
-    expect(network.mockedRpcCalls.every((operation: string) => operation === 'get_best_score_ranking')).toBe(true);
-  });
+  // Under software-rendered WebKit, the 15-switch home sweep can exhaust
+  // one deadline even when an individual locale's controls are reachable.
+  // Give each fixed batch the same timeout and keep every acceptance assertion.
+  for (let start = 0; start < LANGUAGES.length; start += 5) {
+    const batch = LANGUAGES.slice(start, start + 5);
+    test(`mobile home share controls are reachable at ${viewport.width}x${viewport.height} for locales ${batch.join(", ")}`, async ({ page, context }) => {
+      test.setTimeout(90_000);
+      const network = await openSharePage(page, context);
+      await page.setViewportSize(viewport);
+      for (const language of batch) {
+        await page.locator('#home [data-language-select]').selectOption(language);
+        await expect(page.locator('html')).toHaveAttribute('lang', language === 'pt-BR' ? 'pt-BR' : language);
+        await assertTapTarget(page, '#start');
+        await assertTapTarget(page, '#share-home');
+        await page.locator('#share-home').click();
+        await assertLatestShareIntent(page);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      }
+      expect(network.unexpected).toEqual([]);
+      expect(network.mockedRpcCalls.every((operation: string) => operation === 'get_best_score_ranking')).toBe(true);
+    });
+  }
 
   test(`mobile result share controls are reachable at ${viewport.width}x${viewport.height} for every locale`, async ({ page, context }) => {
     test.setTimeout(90_000);

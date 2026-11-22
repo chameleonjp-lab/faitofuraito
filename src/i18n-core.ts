@@ -18,13 +18,19 @@ export function normalizeLanguageSelection(value: unknown): LanguageSelection {
 function resolveBrowserTag(tag: string): LanguageCode | null {
   const normalized = tag.trim().replaceAll('_', '-').toLowerCase();
   if (!normalized) return null;
-  if (normalized.startsWith('zh-')) {
-    return /(^|-)hant($|-)|(^|-)tw($|-)|(^|-)hk($|-)|(^|-)mo($|-)/i.test(normalized)
-      ? 'zh-Hant'
-      : 'zh-Hans';
+  const [base, ...subtags] = normalized.split('-');
+  if (base === 'zh') {
+    let traditionalRegion = false;
+    for (const subtag of subtags) {
+      // Extension/private-use values cannot override a language script.
+      if (subtag.length === 1) break;
+      if (subtag === 'hant') return 'zh-Hant';
+      if (subtag === 'hans') return 'zh-Hans';
+      if (subtag === 'tw' || subtag === 'hk' || subtag === 'mo') traditionalRegion = true;
+    }
+    return traditionalRegion ? 'zh-Hant' : 'zh-Hans';
   }
-  if (normalized === 'pt' || normalized.startsWith('pt-')) return 'pt-BR';
-  const base = normalized.split('-')[0];
+  if (base === 'pt') return 'pt-BR';
   return LANGUAGE_CODES.find(code => code.toLowerCase() === base) ?? null;
 }
 
@@ -34,7 +40,7 @@ export function resolveLocale(selection: LanguageSelection | string, browserLang
     const resolved = resolveBrowserTag(language);
     if (resolved) return resolved;
   }
-  return 'en';
+  return browserLanguages.some(language => language.trim().length > 0) ? 'en' : 'ja';
 }
 
 function placeholderCounts(value: string): Map<string, number> {
