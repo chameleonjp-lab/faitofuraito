@@ -455,6 +455,10 @@ input::placeholder { color: #a4b9b9; }
 .display-check, .dialog .display-check { margin: 6px 0 0; color: #c5d2cf; font-size: .65rem; line-height: 1.5; overflow-wrap: anywhere; }
 .result-lab-link { margin: 12px 0 2px !important; text-align: center; }
 .result-lab-link a { display: inline-flex; min-height: 44px; align-items: center; color: #e0d4ac; font-size: .73rem; text-underline-offset: 3px; }
+.result-image-actions { border: 1px solid #bad3c82b; padding: 8px; margin-top: 8px; }
+.result-image-actions p { margin: 0 0 6px; color: #e6cea0; }
+.result-image-actions a { display: inline-flex; align-items:center; min-height: 48px; margin: 2px; }
+.result-image-actions[hidden], .result-image-actions a[hidden] { display: none; }
 .share-status { min-height: 1.2em; margin: 3px 0 5px !important; color: #f0d8a6 !important; font-size: .7rem !important; }
 .result-details > .wide { margin-top: 8px; }
 
