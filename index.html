@@ -180,6 +180,11 @@
             </dl>
             <p class="result-tip">得点 = 撃墜点 + 節弾点 + 宙返り点 − 損傷減点（0点が下限）。機体接触で撃墜した敵も通常の撃墜数に含みます。</p>
             <button id="share-result" class="secondary wide" type="button">Xでシェア</button>
+            <section id="result-image-actions" class="result-image-actions" hidden>
+              <p role="status" aria-live="polite"></p>
+              <a class="secondary" download="fight-flight-result.png" hidden></a>
+              <a class="secondary" target="_blank" rel="noopener noreferrer"></a>
+            </section>
             <textarea id="result-share-fallback" readonly hidden aria-label="シェア文"></textarea>
             <p id="share-status" class="share-status" role="status" aria-live="polite"></p>
             <button id="result-controls" class="secondary wide" type="button">操作設定</button>
