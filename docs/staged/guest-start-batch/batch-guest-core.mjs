@@ -4,6 +4,9 @@ const activeSlugs=new Set(['faitofuraito_normal','faitofuraito_easy']);
 const tokyo=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit'});
 const minute=60_000,lease=30_000;
 const supportedMode=(slug)=>activeSlugs.has(slug);
+// These control rows have no due field, so the receipts index never emits them.
+const pacingKey=slug=>'control:anonymous-start-pacing:'+slug;
+const pacingAt=row=>Math.max(row?.leaseUntil??0,row?.nextAt??0);
 export function createGuestStartBatch({store,send,newToken,now=Date.now,allocate=false,drain=allocate}) {
   async function storeReceipt(input){
     const {startId,gameSlug,clientVersion,startedAt}=input;
@@ -28,16 +31,22 @@ export function createGuestStartBatch({store,send,newToken,now=Date.now,allocate
     const claim=await store.write(async tx=>{
       const t=now(),token=newToken();
       if(!UUID.test(token))throw Error('invalid lease token');
-      const rows=(await tx.pending()).filter(e=>!e.playId&&!e.terminal&&(e.due<=t||(early&&!e.attempts))&&!(e.lease?.until>t))
+      const pace=new Map();
+      for(const slug of activeSlugs) pace.set(slug, await tx.get(pacingKey(slug)));
+      const rows=(await tx.pending()).filter(e=>supportedMode(e.gameSlug)&&pacingAt(pace.get(e.gameSlug))<=t&&
+        !e.playId&&!e.terminal&&(e.due<=t||(early&&!e.attempts))&&!(e.lease?.until>t))
         .sort((a,b)=>a.due-b.due||a.startId.localeCompare(b.startId)).slice(0,12);
+      const modes=new Set(rows.map(row=>row.gameSlug));
+      for(const slug of modes) await tx.put({startId:pacingKey(slug),nextAt:pace.get(slug)?.nextAt??0,leaseToken:token,leaseUntil:t+lease});
       for(const e of rows){e.lease={token,until:t+lease};await tx.put(e);}
-      return {rows,token};
+      return {rows,token,modes};
     });
     if(!claim.rows.length)return 0;
     let reply;
     try{reply=await send(requestBody(claim.rows));}catch{reply=null;}
     return store.write(async tx=>{
       let completed=0;
+      const acceptedModes=new Set();
       for(const [i,candidate] of claim.rows.entries()){
         const saved=await tx.get(candidate.startId);
         if(!saved||saved.lease?.token!==claim.token||saved.playId||saved.terminal) continue;
@@ -46,6 +55,7 @@ export function createGuestStartBatch({store,send,newToken,now=Date.now,allocate
         const t=now();
         if(disposition.disposition==='guest-count-confirmed'){
           await tx.put({...disposition.entry,lease:null,due:null});completed++;
+          acceptedModes.add(saved.gameSlug);
         }else if(disposition.disposition==='quarantine'&&['invalid_receipt','start_id_conflict','invalid_input','required_input_missing'].includes(outcome?.reason)){
           // Keep the original record and reason. No fallback or new ID.
           await tx.put({...saved,lease:null,terminal:true,error:outcome.reason,due:null});
@@ -54,6 +64,12 @@ export function createGuestStartBatch({store,send,newToken,now=Date.now,allocate
           const delay=Number.isInteger(wait)&&wait>0&&wait<=600?wait*1000:0;
           await tx.put({...saved,lease:null,attempts:saved.attempts+1,due:t+Math.max(delay,minute*Math.min(8,2**(saved.attempts+1)))});
         }
+      }
+      for(const slug of claim.modes){
+        const control=await tx.get(pacingKey(slug));
+        if(control?.leaseToken!==claim.token)continue;
+        await tx.put({...control,leaseToken:null,leaseUntil:0,
+          nextAt:acceptedModes.has(slug)?Math.max(control.nextAt,now()+minute):control.nextAt});
       }
       return completed;
     });
@@ -67,8 +83,10 @@ export function createGuestStartBatch({store,send,newToken,now=Date.now,allocate
   async function nextWake(){
     if(!drain)return null;
     return store.write(async tx=>{
-      const due=(await tx.pending()).filter(x=>!x.terminal&&!x.playId&&x.due!==null)
-        .map(x=>Math.max(x.due,x.lease?.until??0));
+      const pace=new Map();
+      for(const slug of activeSlugs) pace.set(slug,await tx.get(pacingKey(slug)));
+      const due=(await tx.pending()).filter(x=>supportedMode(x.gameSlug)&&!x.terminal&&!x.playId&&x.due!==null)
+        .map(x=>Math.max(x.due,x.lease?.until??0,pacingAt(pace.get(x.gameSlug))));
       return due.length?due.reduce((a,b)=>Math.min(a,b)):null;
     });
   }
