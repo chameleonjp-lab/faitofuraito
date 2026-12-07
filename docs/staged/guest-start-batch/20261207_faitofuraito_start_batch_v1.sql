@@ -1,7 +1,9 @@
 -- Local disabled-by-default candidate. Never activate catalog rows.
 begin;
+set local lock_timeout='100ms';
+set local statement_timeout='5s';
 -- Ensure the overlap check and trigger installation cannot race existing writes.
-lock table private.faitofuraito_guest_plays_v1, private.game_play_sessions in share row exclusive mode;
+lock table private.faitofuraito_guest_plays_v1, private.game_play_sessions in share row exclusive mode nowait;
 do $$ begin
   if (select pg_catalog.md5(prosrc) from pg_catalog.pg_proc
       where oid='public.start_game_play_v1(uuid,text,text,text)'::regprocedure) is distinct from 'da30b91849f0046eeba6c46aef745212'
