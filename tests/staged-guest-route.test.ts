@@ -1,5 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {createGuestStartBatch} from '../docs/staged/guest-start-batch/batch-guest-core.mjs';
 import {createRankingService,RANKING_PENDING_STORAGE_KEY} from '../src/ranking';
 const id=(n:number)=>'11111111-1111-4111-8111-'+String(n).padStart(12,'0');
 test('staged guests do not feed the legacy outbox, including on finish or durability failure',async()=>{
@@ -25,4 +26,39 @@ test('staged guests do not feed the legacy outbox, including on finish or durabi
  await r.retryPending();
  assert.ok(network.some(u=>u.endsWith('start_game_play_v1')));
  assert.ok(!network.some(u=>u.endsWith('start_faitofuraito_guest_play_v1')));
+});
+
+test('staged guest cooldown is shared by tabs, without blocking another mode', async () => {
+  const disk = new Map(), sent = [];
+  const start = Date.parse('2026-12-07T14:59:59Z');
+  let now = start, token = 500;
+  const store = {write: async work => work({
+    get: async key => disk.get(key),
+    put: async row => {disk.set(row.startId,row);},
+    pending: async () => Array.from(disk.values()).filter(row => Number.isFinite(row.due)),
+  })};
+  const send = async ({p_receipts}) => {
+    sent.push(p_receipts);
+    return {status:'processed',items:Object.fromEntries(p_receipts.map((x,i)=>[String(i+1), {
+      status:'accepted', accepted:true, start_id:x.start_id, game_slug:x.game_slug,
+      play_id:id(1000 + ++token),duplicate:false,
+    }]))};
+  };
+  const open=()=>createGuestStartBatch({store,send,newToken:()=>id(++token),now:()=>now,allocate:true});
+  const a=open(),b=open();
+  for(let i=1;i<=13;i++) await a.record({
+    startId:id(i),gameSlug:'faitofuraito_normal',startedAt:start+i*100,clientVersion:'fixture',
+  });
+  assert.equal(await a.flush({early:true}),12);
+  now=start+1;
+  assert.equal(await b.flush({early:true}),0);
+  await b.record({startId:id(14),gameSlug:'faitofuraito_easy',startedAt:now,clientVersion:'fixture'});
+  assert.equal(await b.flush({early:true}),1);
+  assert.deepEqual(sent[1].map(row=>row.game_slug),['faitofuraito_easy']);
+  now=start+59_999;
+  assert.equal(await open().flush({early:true}),0);
+  now=start+60_000;
+  assert.equal(await open().flush({early:true}),1);
+  assert.equal(sent[2][0].start_id,id(13));
+  assert.equal(sent[2][0].play_day,'2026-12-08');
 });
