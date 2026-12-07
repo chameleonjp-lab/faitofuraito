@@ -63,6 +63,18 @@ test('real browser pointer and focused slider input spring home and release inde
 });
 test('Normal live flight accepts the lever, stops through settings and Easy has none',async({page,browserName},info)=>{
  test.skip(browserName==='webkit','Linux WebKit project verifies production input DOM and settings; software WebGL is unavailable');
+ // Exercise actual browser pointer events and rendering. Keep game frame
+ // timestamps monotonic in this input test, regardless of CI render stalls.
+ // The separate slow-frame test below asserts the pause/release behavior.
+ await page.addInitScript(()=>{
+  const request=window.requestAnimationFrame.bind(window);
+  let time=0, last=-1;
+  Object.defineProperty(performance,'now',{value:()=>time});
+  window.requestAnimationFrame=callback=>request(stamp=>{
+   if(stamp!==last){last=stamp;time+=1000/60;}
+   callback(time);
+  });
+ });
  await page.goto('/');await page.locator('input[value="normal"]').check();await page.locator('#start').click();await expect(page.locator('#throttle')).toBeVisible();await expect(page.locator('#accelerate')).toHaveCount(0);await expect(page.locator('#brake')).toHaveCount(0);
  const box=(await page.locator('#throttle').boundingBox())!;expect(box.width).toBeGreaterThanOrEqual(44);expect(box.height).toBeGreaterThan(box.width);
  const beforeSpeed=Number.parseFloat((await page.locator('#speed').textContent())!);
@@ -116,4 +128,36 @@ test('settings footer and close remain reachable at 200 percent CSS zoom',async(
  const dialog=await page.locator('#control-settings').boundingBox(),viewport=page.viewportSize()!;expect(dialog!.x).toBeGreaterThanOrEqual(0);expect(dialog!.x+dialog!.width).toBeLessThanOrEqual(viewport.width);
  await page.screenshot({path:info.outputPath('lever-settings-css-zoom-200.png')});
  await page.locator('#control-cancel').click();await expect(page.locator('#control-settings')).toBeHidden();
+});
+
+test('the live lever is blocked by the intentional slow-frame pause and works after manual resume',async({page,browserName})=>{
+ test.skip(browserName==='webkit','Linux WebKit project lacks software WebGL; production DOM input is covered above.');
+ await page.addInitScript(()=>{
+  const real=window.requestAnimationFrame.bind(window);
+  let skip=false;
+  Object.assign(window,{reportSyntheticSlowFrame:()=>skip=true});
+  window.requestAnimationFrame=f=>real(time=>{
+   if(skip){skip=false;f(time+1550);}else f(time);
+  });
+ });
+ await page.goto('/');
+ await page.locator('input[value="normal"]').check();
+ await page.locator('#start').click();
+ await expect(page.locator('#throttle')).toBeVisible();
+ await page.evaluate(()=>(window as any).reportSyntheticSlowFrame());
+ await expect(page.locator('#pause-note')).toContainText('画面の更新が止まったため');
+ const throttle=page.locator('#throttle');
+ const box=await throttle.boundingBox();if(!box)throw new Error('no lever box');
+ const hit=await page.evaluate(({x,y})=>document.elementFromPoint(x,y)?.closest('#pause-screen,#throttle')?.id,{x:box.x+box.width/2,y:box.y+22});
+ expect(hit).toBe('pause-screen');
+ await expect(throttle).toHaveAttribute('aria-valuenow','0');
+ await page.locator('#resume').click();
+ await expect(page.locator('#pause-screen')).toBeHidden();
+ const activeBox=await throttle.boundingBox();if(!activeBox)throw new Error('no active lever box');
+ const before=Number.parseFloat((await page.locator('#speed').textContent())!);
+ await page.mouse.move(activeBox.x+activeBox.width/2,activeBox.y+22);await page.mouse.down();
+ await expect(throttle).toHaveAttribute('aria-valuenow','100');
+ await expect.poll(async()=>Number.parseFloat((await page.locator('#speed').textContent())!)).toBeGreaterThan(before+1);
+ await page.mouse.up();
+ await expect(throttle).toHaveAttribute('aria-valuenow','0');
 });

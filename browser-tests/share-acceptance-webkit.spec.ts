@@ -113,35 +113,40 @@ for (const viewport of VIEWPORTS) {
     });
   }
 
-  test(`mobile result share controls are reachable at ${viewport.width}x${viewport.height} for every locale`, async ({ page, context }) => {
-    test.setTimeout(90_000);
-    const network = await openSharePage(page, context);
-    await page.setViewportSize(VIEWPORTS[0]);
-    await page.locator('#home [data-language-select]').selectOption('ja');
-    await page.locator('input[name="game-mode"][value="normal"]').check();
-    await page.locator('#pilot-name').fill('');
-    await page.locator('#start').click();
-    await page.waitForFunction(() => (window as any).flightSnapshot?.().phase === 'playing');
-    await endAnonymousFlight(page);
-    await expect(page.locator('#result')).toBeVisible();
-    const endedRun = await page.evaluate(() => (window as any).flightSnapshot());
-    expect(endedRun.phase).toBe('ended');
-
-    await page.setViewportSize(viewport);
-    for (const language of LANGUAGES) {
-      await page.locator('#result [data-language-select]').selectOption(language);
-      await expect(page.locator('html')).toHaveAttribute('lang', language === 'pt-BR' ? 'pt-BR' : language);
-      expect(await page.evaluate(() => (window as any).flightSnapshot())).toEqual(endedRun);
-      await assertTapTarget(page, '#share-result');
-      await assertTapTarget(page, '#result-return-home');
-      await page.locator('#share-result').click();
-      await assertLatestShareIntent(page);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    }
-    await page.locator('#result-return-home').click();
-    await expect(page.locator('#home')).toBeVisible();
-    expect(network.unexpected).toEqual([]);
-    expect(network.mockedRpcCalls).toContain('start_faitofuraito_guest_play_v1');
-    expect(network.mockedRpcCalls.every((operation: string) => operation === 'get_best_score_ranking' || operation === 'start_faitofuraito_guest_play_v1')).toBe(true);
-  });
+  // Reuse the home test's fixed locale batches. All result checks and
+  // the normal timeout remain; each part also verifies returning home.
+  for (let start = 0; start < LANGUAGES.length; start += 5) {
+    const batch = LANGUAGES.slice(start, start + 5);
+    test(`mobile result share controls are reachable at ${viewport.width}x${viewport.height} for locales ${batch.join(", ")}`, async ({ page, context }) => {
+      test.setTimeout(90_000);
+      const network = await openSharePage(page, context);
+      await page.setViewportSize(VIEWPORTS[0]);
+      await page.locator('#home [data-language-select]').selectOption('ja');
+      await page.locator('input[name="game-mode"][value="normal"]').check();
+      await page.locator('#pilot-name').fill('');
+      await page.locator('#start').click();
+      await page.waitForFunction(() => (window as any).flightSnapshot?.().phase === 'playing');
+      await endAnonymousFlight(page);
+      await expect(page.locator('#result')).toBeVisible();
+      const endedRun = await page.evaluate(() => (window as any).flightSnapshot());
+      expect(endedRun.phase).toBe('ended');
+  
+      await page.setViewportSize(viewport);
+      for (const language of batch) {
+        await page.locator('#result [data-language-select]').selectOption(language);
+        await expect(page.locator('html')).toHaveAttribute('lang', language === 'pt-BR' ? 'pt-BR' : language);
+        expect(await page.evaluate(() => (window as any).flightSnapshot())).toEqual(endedRun);
+        await assertTapTarget(page, '#share-result');
+        await assertTapTarget(page, '#result-return-home');
+        await page.locator('#share-result').click();
+        await assertLatestShareIntent(page);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      }
+      await page.locator('#result-return-home').click();
+      await expect(page.locator('#home')).toBeVisible();
+      expect(network.unexpected).toEqual([]);
+      expect(network.mockedRpcCalls).toContain('start_faitofuraito_guest_play_v1');
+      expect(network.mockedRpcCalls.every((operation: string) => operation === 'get_best_score_ranking' || operation === 'start_faitofuraito_guest_play_v1')).toBe(true);
+    });
+  }
 }
