@@ -1,0 +1,76 @@
+import {requestBody,resolveStart} from './receipt-route.mjs';
+const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const activeSlugs=new Set(['faitofuraito_normal','faitofuraito_easy']);
+const tokyo=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit'});
+const minute=60_000,lease=30_000;
+const supportedMode=(slug)=>activeSlugs.has(slug);
+export function createGuestStartBatch({store,send,newToken,now=Date.now,allocate=false,drain=allocate}) {
+  async function storeReceipt(input){
+    const {startId,gameSlug,clientVersion,startedAt}=input;
+    if(!UUID.test(startId)||!supportedMode(gameSlug)||!Number.isSafeInteger(startedAt)||startedAt<0||startedAt>8640000000000000||
+       typeof clientVersion!=='string'||clientVersion.length<1||clientVersion.length>80||clientVersion.trim()!==clientVersion||
+       input.displayName!=null)throw TypeError('invalid anonymous start');
+    const playDay=tokyo.format(startedAt);
+    return store.write(async tx=>{
+      const old=await tx.get(startId);
+      if(old){
+        if(old.gameSlug!==gameSlug||old.startedAt!==startedAt||old.clientVersion!==clientVersion)
+          throw new Error('start ID has a different immutable payload');
+        return false;
+      }
+      await tx.put({startId,gameSlug,clientVersion,startedAt,playDay,transport:'batch',displayName:null,playId:null,
+        due:now()+minute,attempts:0,lease:null,terminal:false});
+      return true;
+    });
+  }
+  async function flush({early=false}={}){
+    if(!drain)return 0;
+    const claim=await store.write(async tx=>{
+      const t=now(),token=newToken();
+      if(!UUID.test(token))throw Error('invalid lease token');
+      const rows=(await tx.pending()).filter(e=>!e.playId&&!e.terminal&&(e.due<=t||(early&&!e.attempts))&&!(e.lease?.until>t))
+        .sort((a,b)=>a.due-b.due||a.startId.localeCompare(b.startId)).slice(0,12);
+      for(const e of rows){e.lease={token,until:t+lease};await tx.put(e);}
+      return {rows,token};
+    });
+    if(!claim.rows.length)return 0;
+    let reply;
+    try{reply=await send(requestBody(claim.rows));}catch{reply=null;}
+    return store.write(async tx=>{
+      let completed=0;
+      for(const [i,candidate] of claim.rows.entries()){
+        const saved=await tx.get(candidate.startId);
+        if(!saved||saved.lease?.token!==claim.token||saved.playId||saved.terminal) continue;
+        const outcome=reply?.status==='processed'?reply?.items?.[String(i+1)]:null;
+        const disposition=resolveStart(saved,outcome);
+        const t=now();
+        if(disposition.disposition==='guest-count-confirmed'){
+          await tx.put({...disposition.entry,lease:null,due:null});completed++;
+        }else if(disposition.disposition==='quarantine'&&['invalid_receipt','start_id_conflict','invalid_input','required_input_missing'].includes(outcome?.reason)){
+          // Keep the original record and reason. No fallback or new ID.
+          await tx.put({...saved,lease:null,terminal:true,error:outcome.reason,due:null});
+        }else{
+          const wait=outcome?.retry_after_seconds??reply?.retry_after_seconds;
+          const delay=Number.isInteger(wait)&&wait>0&&wait<=600?wait*1000:0;
+          await tx.put({...saved,lease:null,attempts:saved.attempts+1,due:t+Math.max(delay,minute*Math.min(8,2**(saved.attempts+1)))});
+        }
+      }
+      return completed;
+    });
+  }
+  const record = input => allocate ? storeReceipt(input) : Promise.resolve(false);
+  // Restoration is only used with previously owned entries read from the
+  // separate journal; new acquisition stays off if rollout is stopped.
+  const restore = input => (allocate||drain)?storeReceipt(input):Promise.resolve(false);
+  const has = id => store.write(async tx=>Boolean(await tx.get(id)));
+  const isCounted = id => store.write(async tx=>Boolean((await tx.get(id))?.playId));
+  async function nextWake(){
+    if(!drain)return null;
+    return store.write(async tx=>{
+      const due=(await tx.pending()).filter(x=>!x.terminal&&!x.playId&&x.due!==null)
+        .map(x=>Math.max(x.due,x.lease?.until??0));
+      return due.length?due.reduce((a,b)=>Math.min(a,b)):null;
+    });
+  }
+  return {record,restore,has,isCounted,flush,nextWake};
+}
