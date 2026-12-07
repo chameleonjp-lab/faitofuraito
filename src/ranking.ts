@@ -107,7 +107,13 @@ export type RankingFetchResult =
   | { state: 'ready'; rows: RankingRow[]; fetchedAt: string }
   | { state: 'retryable_failed' | 'permanent_failed'; rows: []; diagnostic: RankingDiagnostic };
 
+export interface StagedGuestStartRoute {
+  accepts(mode: RankingMode): boolean;
+  record(entry: {startId:string;gameSlug:string;clientVersion:string;startedAt:number}): Promise<boolean>;
+  isCounted(id: string): Promise<boolean>;
+}
 export interface RankingServiceOptions {
+  stagedGuestStart?: StagedGuestStartRoute;
   fetch?: typeof fetch;
   storage?: StorageLike | null;
   idFactory?: () => string;
@@ -317,6 +323,7 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
   const listeners = new Set<(snapshot: RankingServiceSnapshot) => void>();
   const processors = new Map<string, Promise<RankingPlayStatus>>();
   const restoredIncomplete = new Set<string>();
+  const stagedGuestIds = new Map<string, 'anonymous' | 'invalid_name'>();
 
   function inspectStoredQueue(value: unknown): { entries: StoredPlay[]; invalidIndexes: number[]; invalidItems: unknown[] } | null {
     if (!Array.isArray(value)) return null;
@@ -1017,6 +1024,22 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
       lastFailure: null,
     };
     const handle = makeHandle(entry);
+    const candidate=options.stagedGuestStart;
+    if (candidate && disposition.displayName === null && candidate.accepts(input.mode)) {
+      // Never expose a staged record to a cached legacy queue reader, even
+      // briefly. A save failure does not mint a second ID via the old route.
+      stagedGuestIds.set(id,disposition.reason==='invalid_name'?'invalid_name':'anonymous');
+      const startedAt=now().getTime();
+      setStatus(id,{state:'queued',ranked:false,phase:'start',localPlayUnrecorded:true});
+      const fail=()=>setStatus(id,{state:'local_unrecorded',ranked:false,phase:'start',
+        localPlayUnrecorded:true,reason:disposition.reason==='invalid_name'?'invalid_name':'storage_unavailable'});
+      try {
+        // The adapter may synchronously journal before awaiting IndexedDB.
+        void candidate.record({startId:id,gameSlug:entry.gameSlug,clientVersion:entry.clientVersion,startedAt})
+          .then(saved=>{if(!saved)fail()}).catch(fail);
+      } catch { fail(); }
+      return handle;
+    }
     if (!addEntry(entry)) {
       setStatus(id, {
         state: 'local_unrecorded',
@@ -1047,6 +1070,17 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
       return invalid;
     }
     const status = statuses.get(handle.id);
+    const stagedReason=stagedGuestIds.get(handle.id);
+    if(stagedReason&&options.stagedGuestStart){
+      // Guest results must not trigger an old start or a ranked submission.
+      const counted=await options.stagedGuestStart.isCounted(handle.id).catch(()=>false);
+      if(counted){
+        const settled:RankingPlayStatus={state:'unranked',ranked:false,phase:null,localPlayUnrecorded:false,reason:stagedReason,counted:true};
+        setStatus(handle.id,settled);
+        return settled;
+      }
+      return status??{state:'queued',ranked:false,phase:'start',localPlayUnrecorded:true};
+    }
     if (status?.state === 'submitted' || status?.state === 'unranked') return status;
     const oldEntry = findEntry(handle.id);
     if (!oldEntry) return status ?? makeFailure('finish_game_play_v1', { startId: handle.startId }, 'permanent_failed', 'finish', null, 'MISSING_PLAY_SESSION', handle.ranked, true);
