@@ -291,11 +291,22 @@ test('manually aimed Easy destruction pauses, expires and clears on replay',asyn
 test.describe('dense mobile tracer rendering',()=>{
  test.use({deviceScaleFactor:3});
  test('readable real bullets retain CSS width across portrait/landscape and clear on replay',async({page},info)=>{
+  await page.clock.install({time: new Date('2026-12-08T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-12-08T00:00:01Z'));
   await page.goto('/');await page.locator('input[name="game-mode"][value="normal"]').check();await page.locator('#start').click();
   await page.keyboard.down('Space');
-  await page.waitForFunction(()=>{const s=(window as any).flightSnapshot?.();return s?.elapsed>.4&&s.render.tracerSegments>0;});
+  for(let tick=0;tick<30;tick++){
+   await advanceRenderedClock(page,100);
+   const state=await snapshot(page);
+   expect(state.phase).toBe('playing');
+   if(state.elapsed>.4&&state.render.tracerSegments>0)break;
+  }
+  const firing=await snapshot(page);
+  expect(firing.elapsed).toBeGreaterThan(.4);
+  expect(firing.render.tracerSegments).toBeGreaterThan(0);
   await page.keyboard.up('Space');await page.locator('#pause').click();
-  const paused=await snapshot(page);expect(paused.render.tracerCoreWidth).toBe(1.5);expect(paused.render.tracerOutlineWidth).toBe(2.5);
+  await expect(page.locator('#pause-screen')).toBeVisible();
+  const paused=await snapshot(page);expect(paused.phase).toBe('paused');expect(paused.render.tracerCoreWidth).toBe(1.5);expect(paused.render.tracerOutlineWidth).toBe(2.5);
   expect(await page.evaluate(()=>devicePixelRatio)).toBe(3);
   for(const size of [{width:393,height:852},{width:852,height:393}]){
    await page.setViewportSize(size);
@@ -304,8 +315,14 @@ test.describe('dense mobile tracer rendering',()=>{
    const s=await snapshot(page);expect(s.elapsed).toBe(paused.elapsed);expect(s.render.tracerSegments).toBe(paused.render.tracerSegments);
   }
   await page.locator('#quit').click();await page.locator('#start').click();
-  await page.waitForFunction(()=>(window as any).flightSnapshot().elapsed>.2);
-  expect((await snapshot(page)).render.tracerSegments).toBe(0);
+  for(let tick=0;tick<20&&(await snapshot(page)).elapsed<=.2;tick++){
+   await advanceRenderedClock(page,100);
+   expect((await snapshot(page)).phase).toBe('playing');
+  }
+  const replay=await snapshot(page);
+  expect(replay.phase).toBe('playing');
+  expect(replay.elapsed).toBeGreaterThan(.2);
+  expect(replay.render.tracerSegments).toBe(0);
  });
 });
 
