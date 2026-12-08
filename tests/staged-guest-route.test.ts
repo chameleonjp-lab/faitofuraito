@@ -62,3 +62,66 @@ test('staged guest cooldown is shared by tabs, without blocking another mode', a
   assert.equal(sent[2][0].start_id,id(13));
   assert.equal(sent[2][0].play_day,'2026-12-08');
 });
+test('failed normal-mode handoff shares its server wait with fresh starts without delaying easy',async()=>{
+ const disk=new Map(), sent=[];
+ const at=Date.parse('2026-12-07T14:59:59Z');
+ let now=at, sequence=900, first=true;
+ const normal='faitofuraito_normal', easy='faitofuraito_easy';
+ const store={write:async work=>work({
+  get:async key=>disk.get(key), put:async row=>{disk.set(row.startId,row)},
+  pending:async()=>[...disk.values()].filter(row=>Number.isFinite(row.due)),
+ })};
+ const transport=async ({p_receipts})=>{
+  sent.push(p_receipts);
+  if(first){first=false;return {status:'retry',retry_after_seconds:180};}
+  return {status:'processed',items:Object.fromEntries(p_receipts.map((row,i)=>[String(i+1),{
+   status:'accepted',accepted:true,start_id:row.start_id,game_slug:row.game_slug,play_id:id(7000+(++sequence)),duplicate:false,
+  }]))};
+ };
+ const make=()=>createGuestStartBatch({store,send:transport,newToken:()=>id(++sequence),now:()=>now,allocate:true});
+ const start=(tab,num,slug)=>tab.record({startId:id(num),gameSlug:slug,startedAt:now,clientVersion:'fixture'});
+ const tab=make();await start(tab,1,normal);
+ assert.equal(await tab.flush({early:true}),0);
+ now=at+1;
+ const other=make();await start(other,2,normal);
+ assert.equal(await other.flush({early:true}),0);
+ assert.equal(sent.length,1);
+ await start(other,3,easy);
+ assert.equal(await other.flush({early:true}),1);
+ assert.deepEqual(sent[1].map(x=>x.game_slug),[easy]);
+ now=at+179999;assert.equal(await make().flush({early:true}),0);
+ now=at+180000;assert.equal(await make().flush({early:true}),2);
+ assert.deepEqual(sent[2].map(x=>x.start_id).sort(),[id(1),id(2)]);
+});
+
+test('partial acknowledgement retains the longer mode wait and retries only outstanding valid starts',async()=>{
+ const disk=new Map(), seen=[];
+ const at=Date.parse('2026-12-07T14:59:59Z'), mode='faitofuraito_normal';
+ let time=at, seq=1200;
+ const store={write:async work=>work({
+  get:async key=>disk.get(key),put:async row=>{disk.set(row.startId,row)},
+  pending:async()=>[...disk.values()].filter(row=>Number.isFinite(row.due)),
+ })};
+ const send=async ({p_receipts})=>{
+  seen.push(p_receipts.map(row=>row.start_id));
+  return {status:'processed',items:Object.fromEntries(p_receipts.map((r,i)=>{
+   const outcome=seen.length===1&&r.start_id===id(2)?{status:'retry',retry_after_seconds:240}:
+      seen.length===1&&r.start_id===id(3)?{status:'rejected',reason:'invalid_input'}:
+      {status:'accepted',accepted:true,start_id:r.start_id,game_slug:r.game_slug,play_id:id(++seq),duplicate:false};
+   return [String(i+1),outcome];
+  }))};
+ };
+ const open=()=>createGuestStartBatch({store,send,newToken:()=>id(++seq),now:()=>time,allocate:true});
+ const put=(tab,n)=>tab.record({startId:id(n),gameSlug:mode,startedAt:time,clientVersion:'fixture'});
+ const a=open();
+ for(const n of [1,2,3])await put(a,n);
+ assert.equal(await a.flush({early:true}),1);
+ assert.equal(disk.get(id(3)).terminal,true);
+ assert.equal(await a.nextWake(),at+240000);
+ time=at+1;
+ const b=open();await put(b,4);
+ time=at+239999;assert.equal(await b.flush({early:true}),0);
+ time=at+240000;assert.equal(await b.flush({early:true}),2);
+ assert.deepEqual(seen,[[id(1),id(2),id(3)],[id(4),id(2)]]);
+ assert.equal(await b.nextWake(),null);
+});
