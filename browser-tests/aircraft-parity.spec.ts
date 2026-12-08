@@ -305,7 +305,8 @@ test.describe('dense mobile tracer rendering',()=>{
   expect(firing.elapsed).toBeGreaterThan(.4);
   expect(firing.render.tracerSegments).toBeGreaterThan(0);
   await page.keyboard.up('Space');await page.locator('#pause').click();
-  const paused=await snapshot(page);expect(paused.render.tracerCoreWidth).toBe(1.5);expect(paused.render.tracerOutlineWidth).toBe(2.5);
+  await expect(page.locator('#pause-screen')).toBeVisible();
+  const paused=await snapshot(page);expect(paused.phase).toBe('paused');expect(paused.render.tracerCoreWidth).toBe(1.5);expect(paused.render.tracerOutlineWidth).toBe(2.5);
   expect(await page.evaluate(()=>devicePixelRatio)).toBe(3);
   for(const size of [{width:393,height:852},{width:852,height:393}]){
    await page.setViewportSize(size);
@@ -319,6 +320,7 @@ test.describe('dense mobile tracer rendering',()=>{
    expect((await snapshot(page)).phase).toBe('playing');
   }
   const replay=await snapshot(page);
+  expect(replay.phase).toBe('playing');
   expect(replay.elapsed).toBeGreaterThan(.2);
   expect(replay.render.tracerSegments).toBe(0);
  });
@@ -556,4 +558,3 @@ cameraTest(`${mode}: ${contract === 'motion' ? 'rendered camera follows live fli
     }
   }
 });
-
