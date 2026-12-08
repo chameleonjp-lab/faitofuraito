@@ -61,6 +61,14 @@ test.describe('desktop remapping',()=>{
   const time=(await read(page)).elapsed;await page.clock.runFor(250);await page.keyboard.up('Space');
   const afterSpace=await read(page);expect(afterSpace.elapsed).toBeGreaterThan(time+.2);expect(afterSpace.shots).toBe(before);
   await page.keyboard.press('KeyP');await page.locator('#quit').click();
+  await expect(page.locator('#home-controls')).toBeVisible();
+ });
+ test('Enter mapped to pause still starts the game from the focused home button',async({page})=>{
+  await page.clock.install({time:new Date('2026-11-06T00:00:00Z')});
+  await page.clock.pauseAt(new Date(await page.evaluate(()=>Date.now()+1000)));
+  await page.goto('/');
+  await page.locator('#home-controls').click();
+  await page.locator('[data-key-action="pause"]').click();await page.keyboard.press('KeyP');await page.locator('#control-save').click();
   await page.locator('#home-controls').click();await page.locator('[data-key-action="pause"]').click();await page.keyboard.press('Enter');
   await page.locator('#control-save').click();await page.locator('#start').focus();await page.keyboard.press('Enter');
   await page.clock.runFor(250);expect((await read(page)).phase).toBe('playing');
