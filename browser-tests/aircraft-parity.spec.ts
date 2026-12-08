@@ -334,8 +334,13 @@ const cameraViewports = [
   { width: 1280, height: 720 },
 ];
 
-for (const mode of ['easy', 'normal'] as const) for (const contract of ['motion', 'reset'] as const)
-cameraTest(`${mode}: ${contract === 'motion' ? 'rendered camera follows live flight across viewport rotation and input release' : 'camera pose resets through pause, replay and mode changes'}`, async ({ page }) => {
+const cameraContracts = {
+  motion: 'rendered camera follows live input across held-pointer resizing and release',
+  viewport: 'rendered camera matches an active flight across all viewport rotations',
+  reset: 'camera pose resets through pause, replay and mode changes',
+} as const;
+for (const mode of ['easy', 'normal'] as const) for (const contract of ['motion', 'viewport', 'reset'] as const)
+cameraTest(`${mode}: ${cameraContracts[contract]}`, async ({ page }) => {
   await page.addInitScript(() => {
     const events: any[] = [];
     (window as any).__flightViewportEvents = events;
@@ -452,6 +457,21 @@ cameraTest(`${mode}: ${contract === 'motion' ? 'rendered camera follows live fli
       expectRenderedPoseMatchesFlightView(released);
     });
 
+    }
+    if (contract === 'viewport') {
+    const canvas = page.locator('#flight');
+    // Establish meaningful attitude before validating real camera samples through rotations.
+    await stage('establish flight attitude before changing viewport', async () => {
+      const before = await latestCameraSample(page);
+      await page.keyboard.down('ArrowUp');
+      await page.keyboard.down('ArrowRight');
+      await page.clock.runFor(250);
+      await page.keyboard.up('ArrowUp');
+      await page.keyboard.up('ArrowRight');
+      const moved = await latestCameraSample(page);
+      expect(moved.player.pitch).toBeGreaterThan(before.player.pitch + .02);
+      expectRenderedPoseMatchesFlightView(moved);
+    });
     // Actual portrait, short-portrait, landscape and desktop viewports. The
     // 200% case scales the document root font size only; it is not native
     // text-only browser zoom. Orientation changes happen during active flight.
@@ -473,7 +493,7 @@ cameraTest(`${mode}: ${contract === 'motion' ? 'rendered camera follows live fli
       expectRenderedPoseMatchesFlightView(sample);
     });
 
-    } else {
+    } else if (contract === 'reset') {
     // Keep reset verification independent of the full viewport/input matrix.
     // Give its real departure a nonzero position and attitude history first.
     await stage('establish nonzero flight history before resetting', async () => {

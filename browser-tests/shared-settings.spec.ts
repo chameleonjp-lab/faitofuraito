@@ -37,7 +37,7 @@ test.describe('desktop remapping',()=>{
   await page.locator('#control-save').click();await expect(page.locator('#control-settings')).toBeHidden();
   await page.locator('input[value="normal"]').check();await expect(page.locator('#keyboard-guide')).toContainText('F 射撃');
  });
- test('saved custom keys drive real fire and pause, while dialogs preserve stopped time',async({page})=>{
+ test('saved custom keys drive real fire and pause after reload',async({page})=>{
   await page.clock.install({time:new Date('2026-11-06T00:00:00Z')});
   await page.clock.pauseAt(new Date(await page.evaluate(()=>Date.now()+1000)));
   await page.goto('/');await page.locator('#home-controls').click();
@@ -47,6 +47,17 @@ test.describe('desktop remapping',()=>{
   await page.clock.runFor(250);
   await page.keyboard.down('KeyF');await page.clock.runFor(250);await page.keyboard.up('KeyF');
   const fired=await read(page);expect(fired.phase).toBe('playing');expect(fired.shots).toBeGreaterThan(0);
+  await page.keyboard.press('KeyP');await expect(page.locator('#pause-screen')).toBeVisible();
+ });
+ test('saved pause key and settings dialogs preserve stopped time and default fire stays unmapped',async({page})=>{
+  await page.clock.install({time:new Date('2026-11-06T00:00:00Z')});
+  await page.clock.pauseAt(new Date(await page.evaluate(()=>Date.now()+1000)));
+  await page.goto('/');await page.locator('#home-controls').click();
+  await page.locator('[data-key-action="fire"]').click();await page.keyboard.press('KeyF');
+  await page.locator('[data-key-action="pause"]').click();await page.keyboard.press('KeyP');await page.locator('#control-save').click();
+  await page.reload();await page.locator('input[value="normal"]').check();await page.locator('#start').click();
+  await page.clock.runFor(250);
+  expect((await read(page)).phase).toBe('playing');
   await page.keyboard.press('KeyP');await expect(page.locator('#pause-screen')).toBeVisible();const frozen=await read(page);
   await page.locator('#quit').focus();
   expect(await page.locator('#quit').evaluate(element=>element.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',code:'Tab',ctrlKey:true,bubbles:true,cancelable:true})))).toBe(true);
