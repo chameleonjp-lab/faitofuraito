@@ -34,3 +34,32 @@ test('an accepted play identity cannot acknowledge two different starts',()=>{
  const valid={status:'processed',rows:[[0,ids[0],0,ids[2],false],[0,ids[1],1,ids[3],true]]};
  assert.equal(decodeGuestCompact(request,valid).items[2].play_id,ids[3]);
 });
+test('the outbox does not confirm two starts from one ordinary-format play identity',async()=>{
+ const {createGuestStartBatch}=await import('./batch-guest-core.mjs');
+ const state=new Map();
+ const store={write: async work=>work({
+  get:async id=>structuredClone(state.get(id)),
+  put:async row=>state.set(row.startId,structuredClone(row)),
+  pending:async()=>[...state.values()].filter(x=>x.due!=null).map(x=>structuredClone(x)),
+ })};
+ let clock=Date.parse('2026-12-08T14:59:59Z'),fixed=false;
+ const attempts=[];
+ const batch=createGuestStartBatch({store,now:()=>clock,newToken:()=>ids[3],allocate:true,send:async envelope=>{
+  attempts.push(envelope);
+  return {status:'processed',items:Object.fromEntries(envelope.p_receipts.map((x,i)=>[i+1,{
+   status:'accepted',accepted:true,start_id:x.start_id,game_slug:x.game_slug,play_id:fixed?ids[i+2]:ids[2],duplicate:false,
+  }]))};
+ }});
+ for(const item of p_receipts)await batch.record({
+  startId:item.start_id,gameSlug:item.game_slug,clientVersion:item.client_version,startedAt:clock,displayName:null,
+ });
+ clock+=60_001;
+ assert.equal(await batch.flush(),0);
+ assert.equal(await batch.isCounted(ids[0]),false);
+ assert.equal(await batch.isCounted(ids[1]),false);
+ fixed=true;
+ clock=await batch.nextWake();
+ assert.equal(await batch.flush(),2);
+ assert.deepEqual(attempts[0],attempts[1]);
+ assert.deepEqual(attempts[1].p_receipts.map(x=>x.play_day),['2026-12-08','2026-12-08']);
+});

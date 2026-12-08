@@ -44,6 +44,19 @@ export function createGuestStartBatch({store,send,newToken,now=Date.now,allocate
     if(!claim.rows.length)return 0;
     let reply;
     try{reply=await send(requestBody(claim.rows));}catch{reply=null;}
+    if(reply?.status==='processed'){
+      const acceptedIds=new Set();
+      for(const [i,row] of claim.rows.entries()){
+        const outcome=resolveStart(row,reply.items?.[String(i+1)]);
+        if(outcome.disposition!=='guest-count-confirmed') continue;
+        if(acceptedIds.has(outcome.entry.playId)){
+          // No prefix is verified if one canonical play is assigned to two starts.
+          reply=null;
+          break;
+        }
+        acceptedIds.add(outcome.entry.playId);
+      }
+    }
     return store.write(async tx=>{
       let completed=0;
       const modeWaits=new Map();
