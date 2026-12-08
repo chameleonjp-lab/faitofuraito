@@ -21,3 +21,10 @@ test('only verified IDs and modes can acknowledge a receipt',()=>{
  assert.equal(decodeGuestCompact(w,{...ok,rows:[[0,ids[0],1,ids[2],false],ok.rows[1]]}).status,'retry');
  assert.equal(decodeGuestCompact(w,{...ok,rows:[]}).status,'retry');
 });
+test('an accepted play identity cannot acknowledge two different starts',()=>{
+ const request=encodeGuestCompact({p_receipts});
+ const duplicated={status:'processed',rows:[[0,ids[0],0,ids[2],false],[0,ids[1],1,ids[2],true]]};
+ assert.deepEqual(decodeGuestCompact(request,duplicated),{status:'retry'});
+ const valid={status:'processed',rows:[[0,ids[0],0,ids[2],false],[0,ids[1],1,ids[3],true]]};
+ assert.equal(decodeGuestCompact(request,valid).items[2].play_id,ids[3]);
+});
