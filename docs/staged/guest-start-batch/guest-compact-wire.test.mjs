@@ -21,3 +21,45 @@ test('only verified IDs and modes can acknowledge a receipt',()=>{
  assert.equal(decodeGuestCompact(w,{...ok,rows:[[0,ids[0],1,ids[2],false],ok.rows[1]]}).status,'retry');
  assert.equal(decodeGuestCompact(w,{...ok,rows:[]}).status,'retry');
 });
+test('an accepted play identity cannot acknowledge two different starts',()=>{
+ const request=encodeGuestCompact({p_receipts});
+ const duplicated={status:'processed',rows:[[0,ids[0],0,ids[2],false],[0,ids[1],1,ids[2],true]]};
+ assert.deepEqual(decodeGuestCompact(request,duplicated),{status:'retry'});
+ const sameUuid='ab111111-1111-4111-8111-000000000003';
+ const caseOnly={status:'processed',rows:[[0,ids[0],0,sameUuid,false],[0,ids[1],1,sameUuid.toUpperCase(),true]]};
+ assert.deepEqual(decodeGuestCompact(request,caseOnly),{status:'retry'});
+ // A normal retry for just one row still leaves the other valid receipt intact.
+ const partial={status:'processed',rows:[[0,ids[0],0,ids[2],false],[1,ids[1],1,60]]};
+ assert.deepEqual(decodeGuestCompact(request,partial).items[2],{status:'retry',retry_after_seconds:60});
+ const valid={status:'processed',rows:[[0,ids[0],0,ids[2],false],[0,ids[1],1,ids[3],true]]};
+ assert.equal(decodeGuestCompact(request,valid).items[2].play_id,ids[3]);
+});
+test('the outbox does not confirm two starts from one ordinary-format play identity',async()=>{
+ const {createGuestStartBatch}=await import('./batch-guest-core.mjs');
+ const state=new Map();
+ const store={write: async work=>work({
+  get:async id=>structuredClone(state.get(id)),
+  put:async row=>state.set(row.startId,structuredClone(row)),
+  pending:async()=>[...state.values()].filter(x=>x.due!=null).map(x=>structuredClone(x)),
+ })};
+ let clock=Date.parse('2026-12-08T14:59:59Z'),fixed=false;
+ const attempts=[];
+ const batch=createGuestStartBatch({store,now:()=>clock,newToken:()=>ids[3],allocate:true,send:async envelope=>{
+  attempts.push(envelope);
+  return {status:'processed',items:Object.fromEntries(envelope.p_receipts.map((x,i)=>[i+1,{
+   status:'accepted',accepted:true,start_id:x.start_id,game_slug:x.game_slug,play_id:fixed?ids[i+2]:ids[2],duplicate:false,
+  }]))};
+ }});
+ for(const item of p_receipts)await batch.record({
+  startId:item.start_id,gameSlug:item.game_slug,clientVersion:item.client_version,startedAt:clock,displayName:null,
+ });
+ clock+=60_001;
+ assert.equal(await batch.flush(),0);
+ assert.equal(await batch.isCounted(ids[0]),false);
+ assert.equal(await batch.isCounted(ids[1]),false);
+ fixed=true;
+ clock=await batch.nextWake();
+ assert.equal(await batch.flush(),2);
+ assert.deepEqual(attempts[0],attempts[1]);
+ assert.deepEqual(attempts[1].p_receipts.map(x=>x.play_day),['2026-12-08','2026-12-08']);
+});

@@ -19,10 +19,15 @@ export function decodeGuestCompact(request,reply) {
  if(reply?.status!=='processed'||!Array.isArray(reply.rows)||reply.rows.length!==request.p_rows.length)return {status:'retry'};
  // Reject any correlation failure without acknowledging a different record.
  const items={};
+ const acceptedIds=new Set();
  for(const [i,tuple] of reply.rows.entries()){
   const [id,m]=request.p_rows[i];
   if(!Array.isArray(tuple)||tuple[1]!==id||tuple[2]!==m)return {status:'retry'};
   if(tuple[0]===0&&tuple.length===5&&typeof tuple[3]==='string'&&uuid.test(tuple[3])&&typeof tuple[4]==='boolean'){
+   const canonicalId=tuple[3].toLowerCase();
+   // One canonical play can prove only one start in a packet.
+   if(acceptedIds.has(canonicalId))return {status:'retry'};
+   acceptedIds.add(canonicalId);
    items[i+1]={status:'accepted',accepted:true,start_id:id,game_slug:modes[m],play_id:tuple[3],duplicate:tuple[4]};
   }else if(tuple[0]===1&&tuple.length===4&&Number.isInteger(tuple[3])&&tuple[3]>=1&&tuple[3]<=600){
    items[i+1]={status:'retry',retry_after_seconds:tuple[3]};
