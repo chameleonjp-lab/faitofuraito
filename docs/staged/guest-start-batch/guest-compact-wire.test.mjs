@@ -25,6 +25,12 @@ test('an accepted play identity cannot acknowledge two different starts',()=>{
  const request=encodeGuestCompact({p_receipts});
  const duplicated={status:'processed',rows:[[0,ids[0],0,ids[2],false],[0,ids[1],1,ids[2],true]]};
  assert.deepEqual(decodeGuestCompact(request,duplicated),{status:'retry'});
+ const sameUuid='ab111111-1111-4111-8111-000000000003';
+ const caseOnly={status:'processed',rows:[[0,ids[0],0,sameUuid,false],[0,ids[1],1,sameUuid.toUpperCase(),true]]};
+ assert.deepEqual(decodeGuestCompact(request,caseOnly),{status:'retry'});
+ // A normal retry for just one row still leaves the other valid receipt intact.
+ const partial={status:'processed',rows:[[0,ids[0],0,ids[2],false],[1,ids[1],1,60]]};
+ assert.deepEqual(decodeGuestCompact(request,partial).items[2],{status:'retry',retry_after_seconds:60});
  const valid={status:'processed',rows:[[0,ids[0],0,ids[2],false],[0,ids[1],1,ids[3],true]]};
  assert.equal(decodeGuestCompact(request,valid).items[2].play_id,ids[3]);
 });
