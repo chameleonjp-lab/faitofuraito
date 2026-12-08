@@ -46,7 +46,7 @@ export function createGuestStartBatch({store,send,newToken,now=Date.now,allocate
     try{reply=await send(requestBody(claim.rows));}catch{reply=null;}
     return store.write(async tx=>{
       let completed=0;
-      const acceptedModes=new Set();
+      const modeWaits=new Map();
       for(const [i,candidate] of claim.rows.entries()){
         const saved=await tx.get(candidate.startId);
         if(!saved||saved.lease?.token!==claim.token||saved.playId||saved.terminal) continue;
@@ -55,21 +55,23 @@ export function createGuestStartBatch({store,send,newToken,now=Date.now,allocate
         const t=now();
         if(disposition.disposition==='guest-count-confirmed'){
           await tx.put({...disposition.entry,lease:null,due:null});completed++;
-          acceptedModes.add(saved.gameSlug);
+          modeWaits.set(saved.gameSlug,Math.max(modeWaits.get(saved.gameSlug)??0,t+minute));
         }else if(disposition.disposition==='quarantine'&&['invalid_receipt','start_id_conflict','invalid_input','required_input_missing'].includes(outcome?.reason)){
           // Keep the original record and reason. No fallback or new ID.
           await tx.put({...saved,lease:null,terminal:true,error:outcome.reason,due:null});
         }else{
           const wait=outcome?.retry_after_seconds??reply?.retry_after_seconds;
           const delay=Number.isInteger(wait)&&wait>0&&wait<=600?wait*1000:0;
-          await tx.put({...saved,lease:null,attempts:saved.attempts+1,due:t+Math.max(delay,minute*Math.min(8,2**(saved.attempts+1)))});
+          const due=t+Math.max(delay,minute*Math.min(8,2**(saved.attempts+1)));
+          modeWaits.set(saved.gameSlug,Math.max(modeWaits.get(saved.gameSlug)??0,due));
+          await tx.put({...saved,lease:null,attempts:saved.attempts+1,due});
         }
       }
       for(const slug of claim.modes){
         const control=await tx.get(pacingKey(slug));
         if(control?.leaseToken!==claim.token)continue;
         await tx.put({...control,leaseToken:null,leaseUntil:0,
-          nextAt:acceptedModes.has(slug)?Math.max(control.nextAt,now()+minute):control.nextAt});
+          nextAt:Math.max(control.nextAt??0,modeWaits.get(slug)??0)});
       }
       return completed;
     });
@@ -92,3 +94,4 @@ export function createGuestStartBatch({store,send,newToken,now=Date.now,allocate
   }
   return {record,restore,has,isCounted,flush,nextWake};
 }
+
