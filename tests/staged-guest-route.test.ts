@@ -125,3 +125,40 @@ test('partial acknowledgement retains the longer mode wait and retries only outs
  assert.deepEqual(seen,[[id(1),id(2),id(3)],[id(4),id(2)]]);
  assert.equal(await b.nextWake(),null);
 });
+
+for (const mode of ['normal', 'easy'] as const) {
+  test(`an offline legacy guest in ${mode} keeps its original route beside a new staged guest`, async () => {
+    let number = 0;
+    const disk = new Map<string, string>();
+    const storage = { getItem: (key: string) => disk.get(key) ?? null,
+      setItem: (key: string, value: string) => { disk.set(key, value); } };
+    const base = { storage, idFactory: () => id(++number), autoRetryPending: false };
+    const older = createRankingService({ ...base, fetch: async () => new Response('{}', { status: 503 }) });
+    const pending = older.beginPlay({ mode });
+    await older.retryPending();
+    assert.ok(storage.getItem(RANKING_PENDING_STORAGE_KEY)?.includes(pending.startId));
+
+    const legacy: Array<[string | undefined, string]> = [];
+    const staged: Array<[string, string]> = [];
+    const reopened = createRankingService({
+      ...base,
+      fetch: async (url, request) => {
+        const payload = JSON.parse(String(request?.body));
+        legacy.push([new URL(String(url)).pathname.split('/').at(-1), payload.p_start_id]);
+        return Response.json({ accepted: true, duplicate: false, start_id: payload.p_start_id,
+          play_id: id(99), game_slug: payload.p_game_slug, started_at: '2026-12-07T00:00:00Z' });
+      },
+      stagedGuestStart: {
+        accepts: () => true,
+        record: async entry => { staged.push([entry.startId, entry.gameSlug]); return true; },
+        isCounted: async () => false,
+      },
+    });
+    const fresh = reopened.beginPlay({ mode });
+    await reopened.retryPending();
+
+    assert.deepEqual(legacy, [['start_faitofuraito_guest_play_v1', pending.startId]]);
+    assert.deepEqual(staged, [[fresh.startId, `faitofuraito_${mode}`]]);
+    assert.equal(storage.getItem(RANKING_PENDING_STORAGE_KEY), '[]');
+  });
+}
