@@ -1,3 +1,4 @@
+import '../docs/staged/guest-start-batch/guest-compact-wire.test.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createGuestStartBatch} from '../docs/staged/guest-start-batch/batch-guest-core.mjs';
