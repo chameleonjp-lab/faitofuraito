@@ -1,3 +1,5 @@
+import {createGuestStartBatch} from './batch-guest-core.mjs';
+import {createGuestStartLifecycle} from './batch-guest-lifecycle.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {encodeGuestCompact,decodeGuestCompact} from './guest-compact-wire.mjs';
@@ -63,3 +65,50 @@ test('the outbox does not confirm two starts from one ordinary-format play ident
  assert.deepEqual(attempts[0],attempts[1]);
  assert.deepEqual(attempts[1].p_receipts.map(x=>x.play_day),['2026-12-08','2026-12-08']);
 });
+
+const rollbackId=n=>'11111111-1111-4111-8111-'+String(n).padStart(12,'0');
+for (const mode of ['normal','easy']) {
+  test('disabled allocation drains only a preexisting '+mode+' journal', async()=>{
+    const journal=new Map(), disk=new Map(), sent=[];
+    let limited=true, now=Date.parse('2026-12-09T14:59:00Z'), token=900;
+    let online=false;
+    const startedAt=now, gameSlug='faitofuraito_'+mode;
+    const entry={startId:rollbackId(1),gameSlug,clientVersion:'fixture',startedAt};
+    const setTimer=()=>1, clearTimer=()=>{};
+    const open=(enabled, drain)=>{
+      const win=new EventTarget(),doc=new EventTarget();
+      win.navigator={get onLine(){return online;}};
+      win.localStorage={get length(){return journal.size;},key:n=>[...journal.keys()][n],
+        getItem:k=>journal.get(k)??null,setItem:(k,v)=>journal.set(k,v),removeItem:k=>journal.delete(k)};
+      const core=createGuestStartBatch({allocate:enabled,drain,now:()=>now,newToken:()=>rollbackId(++token),
+        store:{write:async work=>{
+          if(limited)throw Error('storage temporarily unavailable');
+          return work({get:async key=>disk.get(key),put:async row=>disk.set(row.startId,row),
+            pending:async()=>[...disk.values()].filter(row=>Number.isFinite(row.due))});
+        }},
+        send:async ({p_receipts})=>{
+          sent.push(...p_receipts);
+          return {status:'processed',items:{1:{status:'accepted',accepted:true,
+            start_id:rollbackId(1),game_slug:gameSlug,play_id:rollbackId(2),duplicate:false}}};
+        }});
+      return createGuestStartLifecycle({win,doc,core,enabled,now:()=>now,setTimer,clearTimer});
+    };
+    const before=open(true,true);
+    assert.equal(await before.record(entry),true);
+    assert.equal(journal.size,1);
+    assert.equal(sent.length,0);
+    before.dispose();
+    limited=false; online=true; now+=180000;
+    const after=open(false,true);
+    assert.equal(await after.record({...entry,startId:rollbackId(3),startedAt:now}),false);
+    await after.wake();
+    assert.equal(sent.length,0);
+    now+=60000;
+    await after.wake(); await after.wake();
+    assert.equal(await after.isCounted(rollbackId(1)),true);
+    assert.equal(await after.isCounted(rollbackId(3)),false);
+    assert.deepEqual(sent.map(r=>[r.start_id,r.play_day,r.game_slug]),[[rollbackId(1),'2026-12-09',gameSlug]]);
+    assert.equal(journal.size,0);
+    after.dispose();
+  });
+}
