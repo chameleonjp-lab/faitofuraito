@@ -713,6 +713,149 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
   let guestExpiryTimer: ReturnType<typeof setTimeout> | undefined;
   const awakenedGuestDeadlines = new Map<string,number>();
 
+  type GuestRescue = {entry:StoredPlay; startedAt:number; due?:number; failures?:number; terminal?:boolean};
+  const rescuedGuests=new Set<string>();
+  let rescueDb:Promise<IDBDatabase|null>|undefined;
+  let opensForCreation=false;
+  let rescueTimer:ReturnType<typeof setTimeout>|undefined;
+  let rescueFlush:Promise<void>|undefined;
+  let rescueTimerKey: string|undefined;
+  let rescueDebounce = false;
+
+  function openGuestRescue(create:boolean):Promise<IDBDatabase|null>{
+    if(!globalThis.indexedDB)return Promise.resolve(null);
+    if(rescueDb)return create&&!opensForCreation?rescueDb.then(db=>db??openGuestRescue(true)):rescueDb;
+    opensForCreation=create;
+    rescueDb=new Promise<IDBDatabase|null>(resolve=>{
+      try{
+        const request=globalThis.indexedDB.open('faitofuraito:legacy-guest-rescue:v1');
+        let blocked=false;
+        request.onupgradeneeded=()=>{if(create)request.result.createObjectStore('starts');else request.transaction?.abort();};
+        request.onblocked=()=>{blocked=true;resolve(null);};
+        request.onerror=()=>resolve(null);
+        request.onsuccess=()=>{
+          const db=request.result;
+          if(blocked||!db.objectStoreNames.contains('starts')){db.close();resolve(null);return;}
+          db.onversionchange=()=>{db.close();rescueDb=undefined;};
+          resolve(db);
+        };
+      }catch{resolve(null);}
+    }).then(db=>{if(!db)rescueDb=undefined;return db;});
+    return rescueDb;
+  }
+
+  async function rescueStore<T>(mode:IDBTransactionMode,create:boolean,work:(store:IDBObjectStore,done:(value:T)=>void)=>void):Promise<T|undefined>{
+    const db=await openGuestRescue(create);
+    if(!db)return undefined;
+    return new Promise(resolve=>{
+      try{
+        const tx=db.transaction('starts',mode);
+        let value:T|undefined;
+        work(tx.objectStore('starts'),next=>{value=next;});
+        tx.oncomplete=()=>resolve(value);
+        tx.onabort=tx.onerror=()=>resolve(undefined);
+      }catch{resolve(undefined);}
+    });
+  }
+
+  function rescueRead(id?:string) {
+    return rescueStore<GuestRescue[]>('readonly',false,(store,done)=>{
+      const query=id?store.get(id):store.getAll();
+      query.onsuccess=()=>done(id?(query.result?[query.result]:[]):query.result);
+    });
+  }
+
+  function rescueSave(row:GuestRescue) {
+    return rescueStore<boolean>('readwrite',true,(store,done)=>{
+      const q=store.get(row.entry.id);
+      q.onsuccess=()=>{
+        if(q.result===undefined){store.add(row,row.entry.id);done(true);}
+        else done(q.result?.entry?.startId===row.entry.startId&&q.result?.startedAt===row.startedAt);
+      };
+    });
+  }
+
+  function rescueUpdate(row:GuestRescue,remove=false) {
+    return rescueStore<boolean>('readwrite',false,(store,done)=>{
+      const q=store.get(row.entry.id);
+      q.onsuccess=()=>{
+        if(q.result?.startedAt!==row.startedAt || q.result?.entry?.startId!==row.entry.startId){done(false);return;}
+        if(remove)store.delete(row.entry.id);
+        else store.put({...row,due:Math.max(q.result.due??0,row.due??0)},row.entry.id);
+        done(true);
+      };
+    });
+  }
+
+  function rescueWake(rows:GuestRescue[]) {
+    if(!automaticGuestExpiry||globalThis.navigator?.onLine===false)return;
+    const list=rows.filter(row=>!row.terminal&&(row.due??0)>now().getTime()).sort((a,b)=>a.due!-b.due!);
+    const row=list[0];
+    if(!row)return;
+    const key=row.entry.id+':'+row.due;
+    if(key===rescueTimerKey)return;
+    rescueTimerKey=key;
+    if(rescueTimer!==undefined)clearTimeout(rescueTimer);
+    rescueTimer=setTimeout(()=>{rescueTimer=undefined;rescueTimerKey=undefined;void flushGuestRescues();},
+      Math.max(0,row.due!-now().getTime()));
+  }
+
+  async function keepRescueFailure(row:GuestRescue, status:RankingPlayStatus, wait?:number) {
+    if(status.state==='permanent_failed')await rescueUpdate({...row,terminal:true});
+    else if(status.state==='retryable_failed'){
+      const failures=Math.min(6,(row.failures??0)+1);
+      const fallback=Math.min(900_000,30_000*2**(failures-1));
+      await rescueUpdate({...row,failures,due:now().getTime()+Math.max(wait??0,fallback)});
+    }
+    setStatus(row.entry.id,status);
+  }
+
+  function flushGuestRescues():Promise<void> {
+    if(rescueFlush)return rescueFlush;
+    if(!globalThis.indexedDB||globalThis.navigator?.onLine===false)return Promise.resolve();
+    rescueDebounce=false;
+    rescueFlush=(async()=>{
+      const rows=await rescueRead()??[];
+      for(const row of rows){
+        const entry=row?.entry;
+        if(!entry || row.terminal || entry.displayName!==null || !isUuid(entry.id) || entry.startId!==entry.id ||
+           (entry.mode!=='normal'&&entry.mode!=='easy') || entry.gameSlug!==RANKING_MODES[entry.mode].slug ||
+           typeof entry.clientVersion!=='string' || !Number.isSafeInteger(row.startedAt) ||
+           (row.due??0)>now().getTime())continue;
+        const work=async()=>{
+          const [current]=await rescueRead(entry.id)??[];
+          if(!current || current.terminal || (current.due??0)>now().getTime())return;
+          rescuedGuests.add(entry.id);
+          const operation='start_faitofuraito_guest_play_v1';
+          const response=await rpc<unknown>(operation,{p_start_id:entry.startId,p_game_slug:entry.gameSlug,
+            p_client_version:entry.clientVersion},{gameSlug:entry.gameSlug,startId:entry.startId});
+          if(!response.ok){
+            await keepRescueFailure(current,{state:response.status,ranked:false,phase:'start',localPlayUnrecorded:true,diagnostic:response.diagnostic},response.retryAfterMs);
+            return;
+          }
+          if(isRecord(response.data) && response.data.accepted===false){
+            await keepRescueFailure(current,failureFromData(operation,entry,'start',response.data.reason));
+            return;
+          }
+          const receipt=validateStartResponse(entry,response.data);
+          if(receipt){
+            await rescueUpdate(current,true);
+            setStatus(entry.id,{state:'unranked',ranked:false,phase:null,localPlayUnrecorded:false,
+              reason:entry.guestReason??'anonymous',counted:true,playId:receipt.playId});
+          }else await keepRescueFailure(current,protocolFailure(operation,entry,'start','INVALID_START_RESPONSE'));
+        };
+        const locks=globalThis.navigator?.locks;
+        if(locks)await locks.request('faitofuraito:guest-rescue:'+entry.id,work);
+        else await work();
+      }
+      rescueWake(await rescueRead()??[]);
+    })().catch(()=>{}).finally(()=>{
+      rescueFlush=undefined;
+      if(rescueDebounce)void flushGuestRescues();
+    });
+    return rescueFlush;
+  }
+
   function armGuestExpiry() {
     if (!automaticGuestExpiry) return;
     if (guestExpiryTimer !== undefined) clearTimeout(guestExpiryTimer);
@@ -1111,6 +1254,20 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
       return handle;
     }
     if (!addEntry(entry)) {
+      if(disposition.displayName===null && globalThis.indexedDB){
+        rescuedGuests.add(id);
+        const startedAt=now().getTime();
+        setStatus(id,{state:'queued',ranked:false,phase:'start',localPlayUnrecorded:true});
+        void rescueSave({entry,startedAt}).then(saved=>{
+          if(saved){
+            // A different save may land while a sender holds an older snapshot.
+            rescueDebounce=true;
+            void flushGuestRescues();
+          }
+          else setStatus(id,{state:'local_unrecorded',ranked:false,phase:'start',localPlayUnrecorded:true,reason:'storage_unavailable'});
+        });
+        return handle;
+      }
       setStatus(id, {
         state: 'local_unrecorded',
         ranked: handle.ranked,
@@ -1140,6 +1297,10 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
       return invalid;
     }
     const status = statuses.get(handle.id);
+    if(rescuedGuests.has(handle.id)){
+      await flushGuestRescues();
+      return statuses.get(handle.id)??{state:'queued',ranked:false,phase:'start',localPlayUnrecorded:true};
+    }
     const stagedReason=stagedGuestIds.get(handle.id);
     if(stagedReason&&options.stagedGuestStart){
       // Guest results must not trigger an old start or a ranked submission.
@@ -1184,6 +1345,7 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
   }
 
   async function retryPending(retryOptions: { includePermanent?: boolean } = {}): Promise<RankingPendingStatus> {
+    await flushGuestRescues();
     const includePermanent = retryOptions.includePermanent ?? false;
     const ids = queue
       .filter(entry => {
@@ -1266,8 +1428,8 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
     fetchBestRanking,
   };
 
-  if (automaticGuestExpiry) window.addEventListener('online',armGuestExpiry);
-  if ((options.autoRetryPending ?? false) && queue.length > 0) {
+  if (automaticGuestExpiry) window.addEventListener('online',()=>{armGuestExpiry();void flushGuestRescues();});
+  if ((options.autoRetryPending ?? false) && (queue.length > 0 || automaticGuestExpiry && globalThis.indexedDB)) {
     queueMicrotask(() => { void retryPending(); });
   }
   return service;
