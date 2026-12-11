@@ -713,7 +713,7 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
   let guestExpiryTimer: ReturnType<typeof setTimeout> | undefined;
   const awakenedGuestDeadlines = new Map<string,number>();
 
-  type GuestRescue = {entry:StoredPlay; startedAt:number; due?:number; terminal?:boolean};
+  type GuestRescue = {entry:StoredPlay; startedAt:number; due?:number; failures?:number; terminal?:boolean};
   const rescuedGuests=new Set<string>();
   let rescueDb:Promise<IDBDatabase|null>|undefined;
   let opensForCreation=false;
@@ -800,6 +800,16 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
       Math.max(0,row.due!-now().getTime()));
   }
 
+  async function keepRescueFailure(row:GuestRescue, status:RankingPlayStatus, wait?:number) {
+    if(status.state==='permanent_failed')await rescueUpdate({...row,terminal:true});
+    else if(status.state==='retryable_failed'){
+      const failures=Math.min(6,(row.failures??0)+1);
+      const fallback=Math.min(900_000,30_000*2**(failures-1));
+      await rescueUpdate({...row,failures,due:now().getTime()+Math.max(wait??0,fallback)});
+    }
+    setStatus(row.entry.id,status);
+  }
+
   function flushGuestRescues():Promise<void> {
     if(rescueFlush)return rescueFlush;
     if(!globalThis.indexedDB||globalThis.navigator?.onLine===false)return Promise.resolve();
@@ -820,9 +830,11 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
           const response=await rpc<unknown>(operation,{p_start_id:entry.startId,p_game_slug:entry.gameSlug,
             p_client_version:entry.clientVersion},{gameSlug:entry.gameSlug,startId:entry.startId});
           if(!response.ok){
-            if(response.retryAfterMs!==undefined)await rescueUpdate({...current,due:now().getTime()+response.retryAfterMs});
-            if(response.status==='permanent_failed')await rescueUpdate({...current,terminal:true});
-            setStatus(entry.id,{state:response.status,ranked:false,phase:'start',localPlayUnrecorded:true,diagnostic:response.diagnostic});
+            await keepRescueFailure(current,{state:response.status,ranked:false,phase:'start',localPlayUnrecorded:true,diagnostic:response.diagnostic},response.retryAfterMs);
+            return;
+          }
+          if(isRecord(response.data) && response.data.accepted===false){
+            await keepRescueFailure(current,failureFromData(operation,entry,'start',response.data.reason));
             return;
           }
           const receipt=validateStartResponse(entry,response.data);
@@ -830,7 +842,7 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
             await rescueUpdate(current,true);
             setStatus(entry.id,{state:'unranked',ranked:false,phase:null,localPlayUnrecorded:false,
               reason:entry.guestReason??'anonymous',counted:true,playId:receipt.playId});
-          }
+          }else await keepRescueFailure(current,protocolFailure(operation,entry,'start','INVALID_START_RESPONSE'));
         };
         const locks=globalThis.navigator?.locks;
         if(locks)await locks.request('faitofuraito:guest-rescue:'+entry.id,work);
