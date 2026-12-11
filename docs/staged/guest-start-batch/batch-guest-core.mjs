@@ -2,12 +2,13 @@ import {requestBody,resolveStart} from './receipt-route.mjs';
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const activeSlugs=new Set(['faitofuraito_normal','faitofuraito_easy']);
 const tokyo=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit'});
-const minute=60_000,lease=30_000;
+const minute=60_000,lease=30_000,sendDeadline=8_000;
 const supportedMode=(slug)=>activeSlugs.has(slug);
 // These control rows have no due field, so the receipts index never emits them.
 const pacingKey=slug=>'control:anonymous-start-pacing:'+slug;
 const pacingAt=row=>Math.max(row?.leaseUntil??0,row?.nextAt??0);
-export function createGuestStartBatch({store,send,newToken,now=Date.now,allocate=false,drain=allocate}) {
+export function createGuestStartBatch({store,send,newToken,now=Date.now,allocate=false,drain=allocate,
+  setDeadlineTimer=setTimeout,clearDeadlineTimer=clearTimeout}) {
   async function storeReceipt(input){
     const {startId,gameSlug,clientVersion,startedAt}=input;
     if(!UUID.test(startId)||!supportedMode(gameSlug)||!Number.isSafeInteger(startedAt)||startedAt<0||startedAt>8640000000000000||
@@ -43,7 +44,20 @@ export function createGuestStartBatch({store,send,newToken,now=Date.now,allocate
     });
     if(!claim.rows.length)return 0;
     let reply;
-    try{reply=await send(requestBody(claim.rows));}catch{reply=null;}
+    // Bound the whole response (including the body) before the lease expires.
+    // A transport that ignores cancellation still cannot hold the outbox.
+    const controller=typeof AbortController==='function'?new AbortController():null;
+    let alarm;
+    try{
+      const deadline=new Promise((_, reject)=>{
+        alarm=setDeadlineTimer(()=>{
+          reject(Error('start batch response deadline'));
+          controller?.abort();
+        },sendDeadline);
+      });
+      reply=await Promise.race([deadline,send(requestBody(claim.rows),{signal:controller?.signal})]);
+    }catch{reply=null;}
+    finally{if(alarm!==undefined)clearDeadlineTimer(alarm);}
     if(reply?.status==='processed'){
       const acceptedIds=new Set();
       for(const [i,row] of claim.rows.entries()){
