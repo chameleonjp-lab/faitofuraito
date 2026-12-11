@@ -163,3 +163,47 @@ for (const mode of ['normal', 'easy'] as const) {
     assert.equal(storage.getItem(RANKING_PENDING_STORAGE_KEY), '[]');
   });
 }
+
+
+test('staged sender releases a hung response before its lease and retries the unchanged receipt',async()=>{
+ const at=Date.parse('2026-12-07T14:59:59Z'),disk=new Map(),calls=[];
+ let now=at, sequence=60, timeout, late, cleared=0, aborted=false;
+ let entered;
+ const inReply=new Promise(resolve=>{entered=resolve;});
+ const store={write:async fn=>fn({
+  get:async key=>disk.get(key), put:async row=>{disk.set(row.startId,row);},
+  pending:async()=>[...disk.values()].filter(row=>Number.isFinite(row.due)),
+ })};
+ const svc=createGuestStartBatch({
+  store,now:()=>now,newToken:()=>id(++sequence),allocate:true,
+  setDeadlineTimer:(cb,ms)=>{assert.equal(ms,8000);timeout=cb;return 1;},
+  clearDeadlineTimer:(key)=>{assert.equal(key,1);cleared++;},
+  send:async ({p_receipts},options)=>{
+   calls.push(p_receipts);
+   const row=p_receipts[0];
+   const reply={status:'processed',items:{'1':{status:'accepted',accepted:true,start_id:row.start_id,
+    game_slug:row.game_slug,play_id:id(99),duplicate:false}}};
+   if(calls.length!==1)return reply;
+   options?.signal?.addEventListener('abort',()=>{aborted=true;});
+   return new Promise(resolve=>{late=()=>resolve(reply);entered();});
+  },
+ });
+ const startId=id(1);
+ await svc.record({startId,gameSlug:'faitofuraito_normal',clientVersion:'fixture',startedAt:at});
+ const held=svc.flush({early:true});await inReply;
+ if(!timeout){late();await held;assert.fail('stalled transport has no local deadline');}
+ now+=8000;timeout();
+ assert.equal(await held,0);
+ assert.equal(aborted,true);
+ assert.equal(cleared,1);
+ assert.equal(await svc.isCounted(startId),false);
+ late();await Promise.resolve();
+ assert.equal(await svc.isCounted(startId),false,'a late result cannot confirm the expired attempt');
+ const due=disk.get(startId).due;
+ assert.ok(due>now);
+ now=due-1;assert.equal(await svc.flush({early:true}),0);assert.equal(calls.length,1);
+ now=due;assert.equal(await svc.flush(),1);
+ assert.deepEqual(calls[1],calls[0]);
+ assert.equal(calls[1][0].play_day,'2026-12-07');
+ assert.equal(await svc.isCounted(startId),true);
+});

@@ -1,0 +1,66 @@
+import { expect, test } from '@playwright/test';
+
+test.use({ serviceWorkers: 'block', deviceScaleFactor: 0.75 });
+const pendingKey = 'faitofuraito.ranking-pending.v1';
+const fixturePlay = '10000000-0000-4000-8000-000000000041';
+const base = Date.parse('2026-12-11T23:55:00+09:00');
+
+for (const mode of ['normal', 'easy'] as const) {
+  test(`anonymous ${mode}: flight starts once and opening a new tab respects its saved wait`, async ({ page, context }, info) => {
+    const origin = new URL(String(info.project.use.baseURL)).origin;
+    const starts: Array<Record<string, unknown>> = [];
+    const unexpected: string[] = [];
+    await context.route('**/*', async route => {
+      const req = route.request(), url = new URL(req.url());
+      if (url.origin === origin) return route.continue();
+      if (url.hostname !== 'mlpnjgezrnhdxsxolyzj.supabase.co' || !url.pathname.startsWith('/rest/v1/rpc/')) {
+        unexpected.push(url.href);
+        return route.abort();
+      }
+      const headers = { 'access-control-allow-origin': origin, 'access-control-allow-headers': '*',
+        'access-control-allow-methods': 'POST, OPTIONS', 'access-control-expose-headers': 'Retry-After' };
+      if (req.method() === 'OPTIONS') return route.fulfill({status:204,headers});
+      const op = url.pathname.split('/').at(-1);
+      if (op === 'get_best_score_ranking') return route.fulfill({json:[],headers});
+      if (op !== 'start_faitofuraito_guest_play_v1') {
+        unexpected.push(String(op));
+        return route.abort();
+      }
+      const body = req.postDataJSON() as Record<string, unknown>;
+      starts.push(body);
+      if (starts.length === 1) return route.fulfill({status:429,headers:{...headers,'retry-after':'600'},body:'fixture busy'});
+      return route.fulfill({headers,json:{
+        accepted:true,duplicate:false,start_id:body.p_start_id,game_slug:body.p_game_slug,play_id:fixturePlay,
+      }});
+    });
+    await page.clock.install({time:new Date(base)});
+    await page.goto('/');
+    await expect(page.locator('#start')).toBeEnabled();
+    await page.locator(`input[name="game-mode"][value="${mode}"]`).check();
+    await expect(page.locator('#pilot-name')).toHaveValue('');
+    expect(starts).toEqual([]);
+    await page.locator('#start').click();
+    await expect(page.locator('#hud')).toBeVisible();
+    const read = async (p:typeof page) => p.evaluate(
+      key=>JSON.parse(localStorage.getItem(key) ?? '[]') as Array<{guestRetryNotBefore?:number;startId:string}>,pendingKey);
+    await expect.poll(async ()=>(await read(page))[0]?.guestRetryNotBefore ?? 0).toBeGreaterThan(base);
+    const [original] = await read(page);
+    expect(starts).toHaveLength(1);
+    expect(starts[0]).toMatchObject({p_start_id:original.startId,p_game_slug:'faitofuraito_'+mode});
+    await page.close();
+
+    const reopened = await context.newPage();
+    const deadline = original.guestRetryNotBefore!;
+    await reopened.clock.install({time:new Date(deadline-30_000)});
+    await reopened.goto('/');
+    await expect(reopened.locator('#start')).toBeEnabled();
+    await reopened.clock.fastForward(5_000);
+    expect((await read(reopened))[0]?.startId).toBe(original.startId);
+    expect(starts).toHaveLength(1);
+    await reopened.clock.fastForward(31_000);
+    await expect.poll(()=>starts.length).toBe(2);
+    expect(starts[1]).toEqual(starts[0]);
+    await expect.poll(()=>read(reopened)).toEqual([]);
+    expect(unexpected).toEqual([]);
+  });
+}
