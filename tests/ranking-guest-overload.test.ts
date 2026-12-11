@@ -43,3 +43,39 @@ for (const mode of ['normal','easy'] as const) {
     assert.equal(packets.length,2);
   });
 }
+
+test('a stale open tab sees the stored deadline even when the overload body never arrives', async () => {
+  const disk = new Map<string,string>();
+  const storage: StorageLike = {getItem:key=>disk.get(key)??null,setItem:(key,value)=>{disk.set(key,value);}};
+  const at=Date.parse('2026-12-11T23:59:59+09:00');
+  let time=at, cancelled=0, requests=0;
+  let release=()=>{};
+  const blocked = new Promise<void>(done=>{release=done;});
+  const attempts: Record<string,unknown>[]=[];
+  const fetch:typeof globalThis.fetch=async (url,init)=>{
+    assert.ok(String(url).startsWith('https://ranking-fixture.test/'));
+    requests++;
+    const fields=JSON.parse(String(init?.body));
+    attempts.push(fields);
+    if(requests===1){
+      await blocked;
+      return new Response(new ReadableStream({cancel(){cancelled++;}}),{status:503,headers:{'Retry-After':'600'}});
+    }
+    return Response.json({accepted:true,duplicate:false,start_id:fields.p_start_id,game_slug:fields.p_game_slug,play_id:'00000000-0000-4000-8000-000000000009'});
+  };
+  const open=()=>createRankingService({storage,fetch,now:()=>new Date(time),supabaseUrl:'https://ranking-fixture.test',timeoutMs:1000});
+  const writer=open(), handle=writer.beginPlay({mode:'normal'});
+  // This tab read the pending receipt before a delay was written to the shared storage.
+  const sibling=open();
+  release();
+  for(let i=0;writer.getPlayStatus(handle)?.state!=='retryable_failed'&&i<40;i++)await new Promise(r=>setImmediate(r));
+  assert.equal(writer.getPlayStatus(handle)?.state,'retryable_failed');
+  assert.equal(cancelled,1,'a response header is enough; do not wait for the body');
+  time+=599999;
+  await sibling.retryPending();
+  assert.equal(requests,1);
+  time++;
+  await sibling.retryPending();
+  assert.equal(requests,2);
+  assert.deepEqual(attempts[1],attempts[0]);
+});
