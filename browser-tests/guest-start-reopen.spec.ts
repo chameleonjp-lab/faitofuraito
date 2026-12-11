@@ -64,3 +64,80 @@ for (const mode of ['normal', 'easy'] as const) {
     expect(unexpected).toEqual([]);
   });
 }
+
+for (const mode of ['normal','easy'] as const) {
+  test(`anonymous ${mode}: a denied primary save keeps the original legacy receipt and delay`, async ({page,context},info)=>{
+    const origin=new URL(String(info.project.use.baseURL)).origin;
+    const calls:Array<Record<string,unknown>>=[];
+    const unexpected:string[]=[];
+    await context.addInitScript(key=>{
+      const old=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(k,v){
+        if(k===key)throw new DOMException('fixture quota','QuotaExceededError');
+        return old.call(this,k,v);
+      };
+    },pendingKey);
+    await context.route('**/*',async route=>{
+      const req=route.request(),url=new URL(req.url());
+      if(url.origin===origin)return route.continue();
+      if(url.hostname!=='mlpnjgezrnhdxsxolyzj.supabase.co'||!url.pathname.startsWith('/rest/v1/rpc/')){
+        unexpected.push(url.href);return route.abort();
+      }
+      const headers={'access-control-allow-origin':origin,'access-control-allow-headers':'*',
+        'access-control-allow-methods':'POST, OPTIONS','access-control-expose-headers':'Retry-After'};
+      if(req.method()==='OPTIONS')return route.fulfill({status:204,headers});
+      if(url.pathname.endsWith('/get_best_score_ranking'))return route.fulfill({headers,json:[]});
+      if(!url.pathname.endsWith('/start_faitofuraito_guest_play_v1')){
+        unexpected.push(url.pathname);return route.abort();
+      }
+      const body=req.postDataJSON() as Record<string,unknown>;calls.push(body);
+      if(calls.length===1)return route.fulfill({status:503,headers:{...headers,'retry-after':'600'},body:'fixture unavailable'});
+      return route.fulfill({headers,json:{accepted:true,duplicate:false,start_id:body.p_start_id,game_slug:body.p_game_slug,play_id:fixturePlay}});
+    });
+    const read=(p:typeof page)=>p.evaluate(()=>new Promise<Array<{entry:{startId:string};startedAt:number;due?:number}>>(resolve=>{
+      const req=indexedDB.open('faitofuraito:legacy-guest-rescue:v1');
+      req.onupgradeneeded=()=>req.transaction?.abort();req.onerror=()=>resolve([]);
+      req.onsuccess=()=>{
+        const db=req.result;
+        const query=db.transaction('starts').objectStore('starts').getAll();
+        query.onsuccess=()=>{db.close();resolve(query.result);};query.onerror=()=>{db.close();resolve([]);};
+      };
+    }));
+    await page.clock.install({time:new Date(base)});
+    await page.goto('/');
+    await expect(page.locator('#start')).toBeEnabled();
+    await page.evaluate(()=>Object.defineProperty(navigator,'onLine',{configurable:true,value:false}));
+    await page.locator(`input[name="game-mode"][value="${mode}"]`).check();
+    await page.locator('#start').click();
+    await expect(page.locator('#hud')).toBeVisible();
+    await expect.poll(async()=>(await read(page)).length).toBe(1);
+    const original=(await read(page))[0];
+    expect(original.startedAt).toBeGreaterThanOrEqual(base);
+    expect(calls).toHaveLength(0);
+    await page.close();
+    const first=await context.newPage();
+    await first.clock.install({time:new Date(base+310_000)});
+    await first.goto('/');
+    await expect.poll(()=>calls.length).toBe(1);
+    await expect.poll(async()=>(await read(first))[0]?.due??0).toBeGreaterThan(base+310_000);
+    const deadline=(await read(first))[0].due!;
+    expect(calls[0]).toMatchObject({p_start_id:original.entry.startId,p_game_slug:'faitofuraito_'+mode});
+    await first.close();
+    const two=await Promise.all([context.newPage(),context.newPage()]);
+    for(const p of two){
+      await p.clock.install({time:new Date(deadline-30_000)});
+      await p.goto('/');
+      await expect(p.locator('#start')).toBeEnabled();
+      await p.clock.fastForward(10_000);
+    }
+    expect(calls).toHaveLength(1);
+    await Promise.all(two.map(p=>p.clock.fastForward(21_000)));
+    await expect.poll(()=>calls.length).toBe(2);
+    expect(calls[1]).toEqual(calls[0]);
+    await expect.poll(()=>read(two[0])).toEqual([]);
+    await Promise.all(two.map(p=>p.reload()));
+    await new Promise(r=>setTimeout(r,250));
+    expect(calls).toHaveLength(2);
+    expect(unexpected).toEqual([]);
+  });
+}
