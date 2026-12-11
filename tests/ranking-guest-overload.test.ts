@@ -1,0 +1,45 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createRankingService, RANKING_MODES, type StorageLike } from '../src/ranking';
+
+for (const mode of ['normal','easy'] as const) {
+  test(`anonymous ${mode}: retirement, retry and reopen cannot shorten the gateway wait`, async () => {
+    const disk = new Map<string,string>();
+    const storage: StorageLike = {getItem:key=>disk.get(key)??null,setItem:(key,value)=>{disk.set(key,value);}};
+    const base = Date.parse('2026-12-11T23:59:59+09:00');
+    let now = base, sequence = 0, ready = false;
+    const packets: Record<string,unknown>[] = [];
+    const id = () => `00000000-0000-4000-8000-${String(++sequence).padStart(12,'0')}`;
+    const fetch: typeof globalThis.fetch = async (resource, init) => {
+      assert.ok(String(resource).startsWith('https://ranking-fixture.test/'));
+      assert.ok(String(resource).endsWith('/start_faitofuraito_guest_play_v1'));
+      const fields = JSON.parse(String(init?.body));
+      packets.push(fields);
+      if(!ready) {
+        const hint = mode==='normal' ? '600' : new Date(base+600000).toUTCString();
+        return new Response('temporarily busy',{status:mode==='normal'?429:503,headers:{'Retry-After':hint}});
+      }
+      return Response.json({accepted:true,duplicate:false,start_id:fields.p_start_id,game_slug:fields.p_game_slug,play_id:id()});
+    };
+    const open = () => createRankingService({storage,fetch,idFactory:id,now:()=>new Date(now),supabaseUrl:'https://ranking-fixture.test'});
+    const first = open();
+    const handle = first.beginPlay({mode});
+    for(let i=0;first.getPlayStatus(handle)?.state!=='retryable_failed'&&i<40;i++)await new Promise(r=>setImmediate(r));
+    assert.equal(first.getPlayStatus(handle)?.state,'retryable_failed');
+    assert.equal(packets.length,1);
+    const reopened = open();
+    ready = true;
+    now += 599999;
+    await first.finishPlay(handle,{resultType:'retire',score:0});
+    await reopened.retryPending();
+    assert.equal(packets.length,1,'both explicit replays obey the saved deadline');
+    now++;
+    await reopened.retryPending();
+    assert.equal(packets.length,2);
+    assert.deepEqual(packets[1],packets[0]);
+    assert.equal(packets[1].p_game_slug,RANKING_MODES[mode].slug);
+    assert.equal(reopened.getPendingStatus().pendingCount,0);
+    await reopened.retryPending();
+    assert.equal(packets.length,2);
+  });
+}

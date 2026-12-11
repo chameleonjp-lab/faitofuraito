@@ -149,6 +149,7 @@ interface StoredPlay {
   playId: string | null;
   result: FrozenResult | null;
   finishConfirmed: boolean;
+  guestRetryNotBefore?: number;
   lastFailure: { phase: RankingFailurePhase; status: 'retryable_failed' | 'permanent_failed'; diagnostic: RankingDiagnostic } | null;
 }
 
@@ -161,6 +162,7 @@ interface RpcFailure {
   ok: false;
   status: 'retryable_failed' | 'permanent_failed';
   diagnostic: RankingDiagnostic;
+  retryAfterMs?: number;
 }
 
 type RpcResult<T> = RpcSuccess<T> | RpcFailure;
@@ -244,6 +246,15 @@ function safeCode(value: unknown): string | null {
   return /^[A-Za-z0-9_-]{1,64}$/.test(code) ? code : null;
 }
 
+function anonymousRetryDelay(header: string | null | undefined, nowMs: number): number | undefined {
+  const value = header?.trim();
+  if (!value) return;
+  const date = /^(?:[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]{3} [A-Za-z]{3} {1,2}\d{1,2} \d{2}:\d{2}:\d{2} \d{4})$/;
+  const delay = /^\d+$/.test(value) ? Number(value) * 1000 :
+    date.test(value) ? Date.parse(value.endsWith(' GMT') ? value : value + ' GMT') - nowMs : NaN;
+  if (Number.isFinite(delay) && delay > 0) return Math.min(3_600_000,delay);
+}
+
 function classifyHttpFailure(status: number, code: string | null, serverMessage: string): 'retryable_failed' | 'permanent_failed' {
   if ([408, 425, 429].includes(status) || status >= 500) return 'retryable_failed';
   const hint = `${code ?? ''} ${serverMessage}`.toLowerCase();
@@ -287,6 +298,7 @@ function validateStoredPlay(value: unknown): value is StoredPlay {
   if ((value.displayName === null) !== (value.guestReason !== null)) return false;
   if (value.playId !== null && !isUuid(value.playId)) return false;
   if (typeof value.finishConfirmed !== 'boolean') return false;
+  if (value.guestRetryNotBefore !== undefined && (value.displayName !== null || !Number.isSafeInteger(value.guestRetryNotBefore) || Number(value.guestRetryNotBefore) < 0)) return false;
   if (value.lastFailure !== null) {
     if (!isRecord(value.lastFailure) || !['start', 'finish', 'submit'].includes(String(value.lastFailure.phase))) return false;
     if (!['retryable_failed', 'permanent_failed'].includes(String(value.lastFailure.status))) return false;
@@ -480,6 +492,7 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
       result: current.result ?? incoming.result,
       playId: current.playId ?? incoming.playId,
       finishConfirmed: current.finishConfirmed || incoming.finishConfirmed,
+      ...(incoming.displayName === null ? {guestRetryNotBefore: Math.max(current.guestRetryNotBefore ?? 0,incoming.guestRetryNotBefore ?? 0)} : {}),
       lastFailure: incoming.lastFailure ?? current.lastFailure,
     };
   }
@@ -612,13 +625,19 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
           body: JSON.stringify(args),
           signal: controller.signal,
         });
+        const retryAfterMs = operation === 'start_faitofuraito_guest_play_v1' && (response.status === 429 || response.status === 503)
+          ? anonymousRetryDelay(response.headers?.get('Retry-After'),now().getTime()) : undefined;
+        if (retryAfterMs !== undefined) {
+          void response.body?.cancel().catch(() => {});
+          return { response, body: null, invalidJson: false, retryAfterMs };
+        }
         try {
           return { response, body: await response.json(), invalidJson: false };
         } catch {
           return { response, body: null, invalidJson: true };
         }
       })();
-      const { response, body, invalidJson } = await Promise.race([request, timeout]);
+      const { response, body, invalidJson, retryAfterMs } = await Promise.race([request, timeout]);
       if (invalidJson) {
         const status = response.ok ? 'retryable_failed' : classifyHttpFailure(response.status, null, '');
         return {
@@ -635,6 +654,7 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
           ok: false,
           status: classifyHttpFailure(response.status, code, message),
           diagnostic: makeDiagnostic(operation, context, now, response.status, code),
+          ...(retryAfterMs !== undefined ? {retryAfterMs} : {}),
         };
       }
       return { ok: true, data: body as T };
@@ -689,11 +709,12 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
     );
   }
 
-  function keepFailure(entry: StoredPlay, status: RankingPlayStatus): RankingPlayStatus {
+  function keepFailure(entry: StoredPlay, status: RankingPlayStatus, guestRetryNotBefore?: number): RankingPlayStatus {
     if (status.state === 'retryable_failed' || status.state === 'permanent_failed') {
       const latest = findEntry(entry.id) ?? entry;
       const replacement: StoredPlay = {
         ...latest,
+        ...(guestRetryNotBefore === undefined ? {} : {guestRetryNotBefore}),
         lastFailure: { phase: status.phase, status: status.state, diagnostic: status.diagnostic },
       };
       replaceEntry(replacement);
@@ -774,6 +795,11 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
       return status;
     }
 
+    // Re-read after merging storage so an already-open tab cannot ignore a wait saved by its sibling.
+    entry = findEntry(entryId) ?? entry;
+    if (entry.displayName === null && !entry.playId && (entry.guestRetryNotBefore ?? 0) > now().getTime())
+      return statusFor(entry);
+
     if (!entry.playId) {
       setStatus(entry.id, { state: 'starting', ranked: entry.displayName !== null, phase: 'start', localPlayUnrecorded: false });
       const operation: RankingOperation = entry.displayName === null ? 'start_faitofuraito_guest_play_v1' : 'start_game_play_v1';
@@ -787,7 +813,7 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
         phase: 'start',
         localPlayUnrecorded: true,
         diagnostic: response.diagnostic,
-      });
+      }, response.retryAfterMs === undefined ? undefined : now().getTime()+response.retryAfterMs);
       if (isRecord(response.data) && response.data.accepted === false) {
         return keepFailure(entry, failureFromData(operation, entry, 'start', response.data.reason));
       }
