@@ -709,6 +709,48 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
     );
   }
 
+  const automaticGuestExpiry = options.autoRetryPending === true && typeof window !== 'undefined';
+  let guestExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+  const awakenedGuestDeadlines = new Map<string,number>();
+
+  function armGuestExpiry() {
+    if (!automaticGuestExpiry) return;
+    if (guestExpiryTimer !== undefined) clearTimeout(guestExpiryTimer);
+    guestExpiryTimer = undefined;
+    for (const id of awakenedGuestDeadlines.keys()) {
+      if (!findEntry(id)) awakenedGuestDeadlines.delete(id);
+    }
+    if (globalThis.navigator?.onLine === false) return;
+    const waiting = queue.filter(e => e.displayName === null && !e.playId &&
+      e.lastFailure?.status === 'retryable_failed' && (e.guestRetryNotBefore ?? 0) > 0 &&
+      awakenedGuestDeadlines.get(e.id) !== e.guestRetryNotBefore);
+    if (!waiting.length) return;
+    const earliest = Math.min(...waiting.map(e=>e.guestRetryNotBefore!));
+    guestExpiryTimer = setTimeout(() => {
+      guestExpiryTimer = undefined;
+      if (globalThis.navigator?.onLine === false) return;
+      void (async()=>{
+        for (const entry of waiting) {
+          const due = entry.guestRetryNotBefore!;
+          if (due > now().getTime() || awakenedGuestDeadlines.get(entry.id) === due) continue;
+          awakenedGuestDeadlines.set(entry.id,due);
+          const recover = async()=>{
+            // An earlier tab may have confirmed and removed the durable entry.
+            // If it is absent, do not resurrect an accepted receipt just to retry.
+            try {
+              const disk = JSON.parse(storage?.getItem(RANKING_PENDING_STORAGE_KEY) ?? '[]');
+              if (!Array.isArray(disk) || !disk.some(e=>isRecord(e) && e.id===entry.id)) return;
+            } catch { return; }
+            await enqueue(entry.id);
+          };
+          if (globalThis.navigator?.locks) {
+            await navigator.locks.request('faitofuraito:guest-expiry:'+entry.id,{ifAvailable:true},lock=>lock ? recover() : undefined);
+          } else await recover();
+        }
+      })().catch(()=>{}).finally(armGuestExpiry);
+    },Math.min(3_600_000,Math.max(0,earliest-now().getTime())));
+  }
+
   function keepFailure(entry: StoredPlay, status: RankingPlayStatus, guestRetryNotBefore?: number): RankingPlayStatus {
     if (status.state === 'retryable_failed' || status.state === 'permanent_failed') {
       const latest = findEntry(entry.id) ?? entry;
@@ -717,7 +759,7 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
         ...(guestRetryNotBefore === undefined ? {} : {guestRetryNotBefore}),
         lastFailure: { phase: status.phase, status: status.state, diagnostic: status.diagnostic },
       };
-      replaceEntry(replacement);
+      if (replaceEntry(replacement) && guestRetryNotBefore !== undefined) armGuestExpiry();
     }
     setStatus(entry.id, status);
     return status;
@@ -797,8 +839,10 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
 
     // Re-read after merging storage so an already-open tab cannot ignore a wait saved by its sibling.
     entry = findEntry(entryId) ?? entry;
-    if (entry.displayName === null && !entry.playId && (entry.guestRetryNotBefore ?? 0) > now().getTime())
+    if (entry.displayName === null && !entry.playId && (entry.guestRetryNotBefore ?? 0) > now().getTime()) {
+      armGuestExpiry();
       return statusFor(entry);
+    }
 
     if (!entry.playId) {
       setStatus(entry.id, { state: 'starting', ranked: entry.displayName !== null, phase: 'start', localPlayUnrecorded: false });
@@ -1222,6 +1266,7 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
     fetchBestRanking,
   };
 
+  if (automaticGuestExpiry) window.addEventListener('online',armGuestExpiry);
   if ((options.autoRetryPending ?? false) && queue.length > 0) {
     queueMicrotask(() => { void retryPending(); });
   }
