@@ -68,6 +68,9 @@ for (const mode of ['normal', 'easy'] as const) {
 for (const mode of ['normal','easy'] as const) {
   test(`anonymous ${mode}: a denied primary save keeps the original legacy receipt and delay`, async ({page,context},info)=>{
     const origin=new URL(String(info.project.use.baseURL)).origin;
+    const fakeRpc='https://ranking-flight-fixture.test';
+    const externalSupabase='https://mlpnjgezrnhdxsxolyzj.supabase.co';
+    const peerPath='/__legacy_receipt_peer';
     const calls:Array<Record<string,unknown>>=[];
     const unexpected:string[]=[];
     await context.addInitScript(key=>{
@@ -79,8 +82,22 @@ for (const mode of ['normal','easy'] as const) {
     },pendingKey);
     await context.route('**/*',async route=>{
       const req=route.request(),url=new URL(req.url());
-      if(url.origin===origin)return route.continue();
-      if(url.hostname!=='mlpnjgezrnhdxsxolyzj.supabase.co'||!url.pathname.startsWith('/rest/v1/rpc/')){
+      if(url.origin===origin){
+        if(!['GET','HEAD'].includes(req.method()))return route.abort();
+        if(url.pathname===peerPath)return route.fulfill({contentType:'text/html',body:
+          '<!doctype html><title>Isolated browser receipt peer</title><script type="module">import "/src/ranking.ts";document.documentElement.dataset.ready="true";</script>'});
+        if(url.pathname==='/src/ranking.ts'){
+          const source=await route.fetch({maxRedirects:0});
+          const body=await source.text();
+          const isolated=body.replaceAll(externalSupabase,fakeRpc);
+          if(!source.ok()||isolated===body||isolated.includes(externalSupabase)){
+            unexpected.push('isolated ranking module not available');return route.abort();
+          }
+          return route.fulfill({contentType:'text/javascript',body:isolated});
+        }
+        return route.continue();
+      }
+      if(url.origin!==fakeRpc||!url.pathname.startsWith('/rest/v1/rpc/')){
         unexpected.push(url.href);return route.abort();
       }
       const headers={'access-control-allow-origin':origin,'access-control-allow-headers':'*',
@@ -104,7 +121,7 @@ for (const mode of ['normal','easy'] as const) {
       };
     }));
     await page.clock.install({time:new Date(base)});
-    await page.goto('/');
+    await page.goto('/',{waitUntil:'domcontentloaded'});
     await expect(page.locator('#start')).toBeEnabled();
     await page.evaluate(()=>Object.defineProperty(navigator,'onLine',{configurable:true,value:false}));
     await page.locator(`input[name="game-mode"][value="${mode}"]`).check();
@@ -117,7 +134,7 @@ for (const mode of ['normal','easy'] as const) {
     await page.close();
     const first=await context.newPage();
     await first.clock.install({time:new Date(base+310_000)});
-    await first.goto('/');
+    await first.goto('/',{waitUntil:'domcontentloaded'});
     await expect.poll(()=>calls.length).toBe(1);
     await expect.poll(async()=>(await read(first))[0]?.due??0).toBeGreaterThan(base+310_000);
     const deadline=(await read(first))[0].due!;
@@ -125,18 +142,23 @@ for (const mode of ['normal','easy'] as const) {
     expect(calls[0]).toMatchObject({p_start_id:original.entry.startId,p_game_slug:'faitofuraito_'+mode});
     await first.close();
     const two=await Promise.all([context.newPage(),context.newPage()]);
-    for(const p of two){
+    // The two reopen peers run the same browser singleton and share real IndexedDB
+    // and Web Locks. Avoid rendering two extra Three.js home scenes in software GL.
+    await Promise.all(two.map(async p=>{
       await p.clock.install({time:new Date(deadline-30_000)});
-      await p.goto('/');
-      await expect(p.locator('#start')).toBeEnabled();
+      await p.goto(peerPath,{waitUntil:'domcontentloaded'});
+      await expect(p.locator('html')).toHaveAttribute('data-ready','true');
       await p.clock.fastForward(10_000);
-    }
+    }));
     expect(calls).toHaveLength(1);
     await Promise.all(two.map(p=>p.clock.fastForward(21_000)));
     await expect.poll(()=>calls.length).toBe(2);
     expect(calls[1]).toEqual(calls[0]);
     await expect.poll(()=>read(two[0])).toEqual([]);
-    await Promise.all(two.map(p=>p.reload()));
+    await Promise.all(two.map(async p=>{
+      await p.reload({waitUntil:'domcontentloaded'});
+      await expect(p.locator('html')).toHaveAttribute('data-ready','true');
+    }));
     await new Promise(r=>setTimeout(r,250));
     expect(calls).toHaveLength(2);
     expect(unexpected).toEqual([]);
