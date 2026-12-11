@@ -91,7 +91,7 @@ for (const mode of ['normal','easy'] as const) {
         unexpected.push(url.pathname);return route.abort();
       }
       const body=req.postDataJSON() as Record<string,unknown>;calls.push(body);
-      if(calls.length===1)return route.fulfill({status:503,headers:{...headers,'retry-after':'600'},body:'fixture unavailable'});
+      if(calls.length===1)return route.fulfill({status:503,headers:mode==='normal'?{...headers,'retry-after':'600'}:headers,body:'fixture unavailable'});
       return route.fulfill({headers,json:{accepted:true,duplicate:false,start_id:body.p_start_id,game_slug:body.p_game_slug,play_id:fixturePlay}});
     });
     const read=(p:typeof page)=>p.evaluate(()=>new Promise<Array<{entry:{startId:string};startedAt:number;due?:number}>>(resolve=>{
@@ -121,6 +121,7 @@ for (const mode of ['normal','easy'] as const) {
     await expect.poll(()=>calls.length).toBe(1);
     await expect.poll(async()=>(await read(first))[0]?.due??0).toBeGreaterThan(base+310_000);
     const deadline=(await read(first))[0].due!;
+    expect(deadline).toBeGreaterThanOrEqual(base+310_000+(mode==='normal'?600_000:30_000));
     expect(calls[0]).toMatchObject({p_start_id:original.entry.startId,p_game_slug:'faitofuraito_'+mode});
     await first.close();
     const two=await Promise.all([context.newPage(),context.newPage()]);
