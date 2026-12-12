@@ -277,7 +277,10 @@ function setSoundLabel(): void {
 }
 
 function updateModeDescription(mode: GameMode): void {
-  el<HTMLAnchorElement>('home-ranking-link').href = flightRankingUrl(mode);
+  const url = flightRankingUrl(mode);
+  for (const id of ['home-ranking-link', 'ranking-lab-link', 'result-ranking-link']) {
+    el<HTMLAnchorElement>(id).href = url;
+  }
   const instructions = el('mode-instructions');
   const description = el('mode-description');
   const touch = inputPresentation.value === 'touch';
