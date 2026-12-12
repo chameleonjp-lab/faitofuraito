@@ -85,7 +85,7 @@ for (const mode of ['normal','easy'] as const) {
       if(url.origin===origin){
         if(!['GET','HEAD'].includes(req.method()))return route.abort();
         if(url.pathname===peerPath)return route.fulfill({contentType:'text/html',body:
-          '<!doctype html><title>Isolated browser receipt peer</title><script type="module">import "/src/ranking.ts";document.documentElement.dataset.ready="true";</script>'});
+          '<!doctype html><title>Isolated browser receipt peer</title>'});
         if(url.pathname==='/src/ranking.ts'){
           const source=await route.fetch({maxRedirects:0});
           const body=await source.text();
@@ -144,20 +144,27 @@ for (const mode of ['normal','easy'] as const) {
     const two=await Promise.all([context.newPage(),context.newPage()]);
     // The two reopen peers run the same browser singleton and share real IndexedDB
     // and Web Locks. Avoid rendering two extra Three.js home scenes in software GL.
-    await Promise.all(two.map(async p=>{
-      await p.clock.install({time:new Date(deadline-30_000)});
-      await p.goto(peerPath,{waitUntil:'domcontentloaded'});
-      await expect(p.locator('html')).toHaveAttribute('data-ready','true');
-      await p.clock.fastForward(10_000);
-    }));
+    await Promise.all(two.map(p=>p.goto(peerPath,{waitUntil:'domcontentloaded'})));
+    // Playwright Clock belongs to the BrowserContext, not the individual tab.
+    // Install and advance it once while both tabs share storage and Web Locks.
+    const start=new Date(deadline-30_000);
+    const clock=two[0].clock;
+    await clock.install({time:new Date(start.getTime()-60_000)});
+    await clock.pauseAt(start);
+    await Promise.all(two.map(p=>p.evaluate(async()=>{ await import(String('/src/ranking.ts')); })));
+    expect(await Promise.all(two.map(p=>p.evaluate(()=>Date.now())))).toEqual([start.getTime(),start.getTime()]);
+    await clock.runFor(10_000);
     expect(calls).toHaveLength(1);
-    await Promise.all(two.map(p=>p.clock.fastForward(21_000)));
+    await clock.runFor(21_000);
+    // Leave the clock paused while the mocked 200 response is delivered. Fast
+    // virtual time during that real network await would test request timeout instead.
+    expect(await Promise.all(two.map(p=>p.evaluate(()=>Date.now())))).toEqual([deadline+1_000,deadline+1_000]);
     await expect.poll(()=>calls.length).toBe(2);
     expect(calls[1]).toEqual(calls[0]);
     await expect.poll(()=>read(two[0])).toEqual([]);
     await Promise.all(two.map(async p=>{
       await p.reload({waitUntil:'domcontentloaded'});
-      await expect(p.locator('html')).toHaveAttribute('data-ready','true');
+      await p.evaluate(async()=>{ await import(String('/src/ranking.ts')); });
     }));
     await new Promise(r=>setTimeout(r,250));
     expect(calls).toHaveLength(2);
