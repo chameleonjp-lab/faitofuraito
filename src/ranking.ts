@@ -722,13 +722,19 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
   let rescueTimerKey: string|undefined;
   let rescueDebounce = false;
 
+  function guestStorageFactory(): IDBFactory | undefined {
+    try { return globalThis.indexedDB; }
+    catch { return undefined; }
+  }
+
   function openGuestRescue(create:boolean):Promise<IDBDatabase|null>{
-    if(!globalThis.indexedDB)return Promise.resolve(null);
+    const factory=guestStorageFactory();
+    if(!factory)return Promise.resolve(null);
     if(rescueDb)return create&&!opensForCreation?rescueDb.then(db=>db??openGuestRescue(true)):rescueDb;
     opensForCreation=create;
     rescueDb=new Promise<IDBDatabase|null>(resolve=>{
       try{
-        const request=globalThis.indexedDB.open('faitofuraito:legacy-guest-rescue:v1');
+        const request=factory.open('faitofuraito:legacy-guest-rescue:v1');
         let blocked=false;
         request.onupgradeneeded=()=>{if(create)request.result.createObjectStore('starts');else request.transaction?.abort();};
         request.onblocked=()=>{blocked=true;resolve(null);};
@@ -812,7 +818,7 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
 
   function flushGuestRescues():Promise<void> {
     if(rescueFlush)return rescueFlush;
-    if(!globalThis.indexedDB||globalThis.navigator?.onLine===false)return Promise.resolve();
+    if(!guestStorageFactory()||globalThis.navigator?.onLine===false)return Promise.resolve();
     rescueDebounce=false;
     rescueFlush=(async()=>{
       const rows=await rescueRead()??[];
@@ -1254,7 +1260,7 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
       return handle;
     }
     if (!addEntry(entry)) {
-      if(disposition.displayName===null && globalThis.indexedDB){
+      if(disposition.displayName===null && guestStorageFactory()){
         rescuedGuests.add(id);
         const startedAt=now().getTime();
         setStatus(id,{state:'queued',ranked:false,phase:'start',localPlayUnrecorded:true});
@@ -1429,7 +1435,7 @@ export function createRankingService(options: RankingServiceOptions = {}): Ranki
   };
 
   if (automaticGuestExpiry) window.addEventListener('online',()=>{armGuestExpiry();void flushGuestRescues();});
-  if ((options.autoRetryPending ?? false) && (queue.length > 0 || automaticGuestExpiry && globalThis.indexedDB)) {
+  if ((options.autoRetryPending ?? false) && (queue.length > 0 || automaticGuestExpiry && guestStorageFactory())) {
     queueMicrotask(() => { void retryPending(); });
   }
   return service;

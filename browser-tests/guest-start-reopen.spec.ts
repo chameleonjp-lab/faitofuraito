@@ -171,3 +171,48 @@ for (const mode of ['normal','easy'] as const) {
     expect(unexpected).toEqual([]);
   });
 }
+
+for(const denyPrimary of [false,true])test('a denied IndexedDB accessor does not stop a flight (primary denied: '+denyPrimary+')', async ({page,context},info)=>{
+  const origin=new URL(String(info.project.use.baseURL)).origin;
+  const starts:Array<Record<string,unknown>>=[],errors:string[]=[],unexpected:string[]=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  await page.addInitScript(primary=>{
+    Object.defineProperty(window,'indexedDB',{configurable:true,get(){throw new DOMException('fixture DB refused','SecurityError');}});
+    const set=Storage.prototype.setItem;
+    if(primary)Storage.prototype.setItem=function(k,v){
+      if(k==='faitofuraito.ranking-pending.v1')throw new DOMException('fixture primary refused','QuotaExceededError');
+      return set.call(this,k,v);
+    };
+  },denyPrimary);
+  await context.route('**/*',async route=>{
+    const req=route.request(),url=new URL(req.url());
+    if(url.origin===origin)return route.continue();
+    if(url.hostname!=='mlpnjgezrnhdxsxolyzj.supabase.co'||!url.pathname.startsWith('/rest/v1/rpc/')){
+      unexpected.push(url.href);return route.abort();
+    }
+    const headers={'access-control-allow-origin':origin,'access-control-allow-headers':'*','access-control-allow-methods':'POST, OPTIONS'};
+    if(req.method()==='OPTIONS')return route.fulfill({status:204,headers});
+    const op=url.pathname.split('/').at(-1);
+    if(op==='get_best_score_ranking')return route.fulfill({json:[],headers});
+    if(op!=='start_faitofuraito_guest_play_v1'){unexpected.push(String(op));return route.abort();}
+    const body=req.postDataJSON();
+    starts.push(body);
+    return route.fulfill({headers,json:{accepted:true,duplicate:false,start_id:body.p_start_id,
+      game_slug:body.p_game_slug,play_id:fixturePlay}});
+  });
+  await page.goto('/');
+  await expect(page.locator('#start')).toBeEnabled();
+  await page.locator('input[name="game-mode"][value="normal"]').check();
+  await page.locator('#start').click();
+  await expect(page.locator('#hud')).toBeVisible();
+  if(denyPrimary) {
+    await page.evaluate(()=>window.dispatchEvent(new Event('online')));
+    expect(await page.evaluate(key=>localStorage.getItem(key),pendingKey)).toBeNull();
+    expect(starts).toEqual([]);
+  }else{
+    await expect.poll(()=>starts.length).toBe(1);
+    expect(starts[0]).toMatchObject({p_game_slug:'faitofuraito_normal'});
+  }
+  expect(errors).toEqual([]);
+  expect(unexpected).toEqual([]);
+});
