@@ -1,3 +1,4 @@
+import { flightGameUrl } from './ranking-links';
 import { formatInteger, formatNumber, translate as t } from './i18n';
 
 export type FlightMode = 'normal' | 'easy';
@@ -14,7 +15,7 @@ export interface ShareableFlightResult {
 
 export type ShareOutcome = 'shared' | 'cancelled' | 'unsupported' | 'failed';
 
-export const CANONICAL_GAME_URL = 'https://chameleonjp-lab.github.io/faitofuraito/';
+export const CANONICAL_GAME_URL = flightGameUrl();
 export const SHARE_HASHTAGS = '#ファイトフライト #ゲーム制作';
 
 const integer = (value: number): string => formatInteger(value);
